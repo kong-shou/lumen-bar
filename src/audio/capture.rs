@@ -49,6 +49,7 @@ pub struct SpectrumProcessor {
     history: [[f32; NUM_BANDS]; HISTORY_FRAMES],
     agc_envelope: f32,
     silence_frames: u32,
+    pub device_id: String,
     pub device_name: String,
 }
 
@@ -77,6 +78,7 @@ impl SpectrumProcessor {
             history: [[0.0; NUM_BANDS]; HISTORY_FRAMES],
             agc_envelope: 0.25,
             silence_frames: 150,
+            device_id: String::new(),
             device_name: "默认输出设备".to_string(),
         }
     }
@@ -276,6 +278,7 @@ impl SpectrumProcessor {
             rms,
             is_silent,
             sample_rate: self.sample_rate,
+            device_id: self.device_id.clone(),
             device_name: self.device_name.clone(),
         }
     }
@@ -325,6 +328,15 @@ unsafe fn detect_format(fmt: *const WAVEFORMATEX) -> (SampleFormat, u16, u32) {
     (sample_fmt, channels, sample_rate)
 }
 
+unsafe fn query_device_id(device: &IMMDevice) -> String {
+    if let Ok(pwstr) = device.GetId() {
+        let s = pwstr.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        return s;
+    }
+    String::new()
+}
+
 unsafe fn query_device_friendly_name(device: &IMMDevice) -> String {
     if let Ok(store) = device.OpenPropertyStore(STGM_READ) {
         if let Ok(prop) = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) {
@@ -350,7 +362,7 @@ pub fn spawn_loopback_thread(shared: SharedSpectrum) {
                 if let Err(err) = res {
                     let _ = err;
                 }
-                thread::sleep(Duration::from_millis(320));
+                thread::sleep(Duration::from_millis(120));
             }
         })
         .ok();
@@ -360,6 +372,7 @@ unsafe fn run_capture_session(shared: &SharedSpectrum) -> windows::core::Result<
     let enumerator: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+    let active_id = query_device_id(&device);
     let device_name = query_device_friendly_name(&device);
 
     let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
@@ -386,9 +399,11 @@ unsafe fn run_capture_session(shared: &SharedSpectrum) -> windows::core::Result<
     audio_client.Start()?;
 
     let mut processor = SpectrumProcessor::new(sample_rate);
+    processor.device_id = active_id.clone();
     processor.device_name = device_name;
     let mut mono_buf = Vec::<f32>::with_capacity(4096);
     let mut last_packet_at = Instant::now();
+    let mut last_device_check = Instant::now();
 
     loop {
         let mut packet_len = match capture_client.GetNextPacketSize() {
@@ -470,8 +485,17 @@ unsafe fn run_capture_session(shared: &SharedSpectrum) -> windows::core::Result<
             last_packet_at = Instant::now();
         }
 
-        // Check if default device changed every ~1.2s? Actually Windows sends DEVICE_INVALIDATED
-        // or we let silent tick smoothly at ~60Hz
+        // Seamlessly detect default audio output hot-swap (headphones / Bluetooth / monitor audio)
+        if !active_id.is_empty() && last_device_check.elapsed() >= Duration::from_millis(350) {
+            last_device_check = Instant::now();
+            if let Ok(cur_dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+                let cur_id = query_device_id(&cur_dev);
+                if !cur_id.is_empty() && cur_id != active_id {
+                    let _ = audio_client.Stop();
+                    return Ok(());
+                }
+            }
+        }
         thread::sleep(Duration::from_millis(10));
     }
     #[allow(unreachable_code)]

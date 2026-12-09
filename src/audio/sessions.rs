@@ -17,7 +17,8 @@ use windows::Win32::Media::Audio::{
     IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED,
 };
 use windows::Win32::System::ProcessStatus::K32GetModuleFileNameExW;
 use windows::Win32::System::Threading::{
@@ -57,76 +58,98 @@ pub fn spawn_sessions_thread(shared: SharedSessions) -> Sender<SessionCommand> {
             let mut last_audible: HashMap<u32, Instant> = HashMap::new();
             let mut next_seq: u64 = 1;
             let mut last_enum = Instant::now() - Duration::from_secs(5);
+            let mut last_snapshot = Instant::now() - Duration::from_secs(5);
+            let mut had_cmd = true;
             let mut window_titles: HashMap<u32, String> = HashMap::new();
+            let mut last_device_id = String::new();
 
             loop {
-                // Handle any pending volume/mute commands first
                 while let Ok(cmd) = rx.try_recv() {
                     apply_session_command(&active_handles, cmd);
+                    had_cmd = true;
                 }
 
                 if last_enum.elapsed() >= Duration::from_millis(450) {
-                    if let Ok(new_handles) = enumerate_active_sessions(&mut meta_cache, wic.as_ref())
+                    if let Ok((dev_id, new_handles)) =
+                        enumerate_active_sessions(&mut meta_cache, wic.as_ref())
                     {
+                        if dev_id != last_device_id {
+                            last_device_id = dev_id;
+                        }
                         active_handles = new_handles;
                     }
                     window_titles = collect_window_titles();
                     last_enum = Instant::now();
                 }
 
-                let now = Instant::now();
-                let mut infos = Vec::with_capacity(active_handles.len());
-                for h in &active_handles {
-                    let seq = *first_seen.entry(h.pid).or_insert_with(|| {
-                        let s = next_seq;
-                        next_seq += 1;
-                        s
-                    });
-                    let peak = h
-                        .meter
-                        .as_ref()
-                        .and_then(|m| m.GetPeakValue().ok())
-                        .unwrap_or(0.0)
-                        .clamp(0.0, 1.0);
-                    let volume = h
-                        .volume
-                        .as_ref()
-                        .and_then(|v| v.GetMasterVolume().ok())
-                        .unwrap_or(1.0)
-                        .clamp(0.0, 1.0);
-                    let muted = h
-                        .volume
-                        .as_ref()
-                        .and_then(|v| v.GetMute().ok())
-                        .map(|b| b.as_bool())
-                        .unwrap_or(false);
-                    if !muted && peak > 0.008 {
-                        last_audible.insert(h.pid, now);
-                    }
-                    let recently_active = !muted
-                        && last_audible
-                            .get(&h.pid)
-                            .map(|t| now.saturating_duration_since(*t) < Duration::from_secs(4))
+                if had_cmd || last_snapshot.elapsed() >= Duration::from_millis(110) {
+                    let now = Instant::now();
+                    let mut infos = Vec::with_capacity(active_handles.len());
+                    for h in &active_handles {
+                        let seq = *first_seen.entry(h.pid).or_insert_with(|| {
+                            let s = next_seq;
+                            next_seq += 1;
+                            s
+                        });
+                        let peak = h
+                            .meter
+                            .as_ref()
+                            .and_then(|m| m.GetPeakValue().ok())
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 1.0);
+                        let volume = h
+                            .volume
+                            .as_ref()
+                            .and_then(|v| v.GetMasterVolume().ok())
+                            .unwrap_or(1.0)
+                            .clamp(0.0, 1.0);
+                        let muted = h
+                            .volume
+                            .as_ref()
+                            .and_then(|v| v.GetMute().ok())
+                            .map(|b| b.as_bool())
                             .unwrap_or(false);
-                    let window_title = window_titles.get(&h.pid).cloned().unwrap_or_default();
+                        if !muted && peak > 0.008 {
+                            last_audible.insert(h.pid, now);
+                        }
+                        let recently_active = !muted
+                            && last_audible
+                                .get(&h.pid)
+                                .map(|t| now.saturating_duration_since(*t) < Duration::from_secs(4))
+                                .unwrap_or(false);
+                        let window_title = window_titles.get(&h.pid).cloned().unwrap_or_default();
 
-                    infos.push(AudioSessionInfo {
-                        pid: h.pid,
-                        app_name: h.app_name.clone(),
-                        window_title,
-                        peak,
-                        volume,
-                        muted,
-                        first_seen_seq: seq,
-                        recently_active,
-                        icon_bgra: h.icon.clone(),
-                    });
+                        infos.push(AudioSessionInfo {
+                            pid: h.pid,
+                            app_name: h.app_name.clone(),
+                            window_title,
+                            peak,
+                            volume,
+                            muted,
+                            first_seen_seq: seq,
+                            recently_active,
+                            icon_bgra: h.icon.clone(),
+                        });
+                    }
+
+                    sort_sessions_stable(&mut infos);
+
+                    *shared.lock() = infos;
+                    last_snapshot = Instant::now();
+                    had_cmd = false;
                 }
 
-                sort_sessions_stable(&mut infos);
-
-                *shared.lock() = infos;
-                thread::sleep(Duration::from_millis(110));
+                match rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(cmd) => {
+                        apply_session_command(&active_handles, cmd);
+                        while let Ok(more) = rx.try_recv() {
+                            apply_session_command(&active_handles, more);
+                        }
+                        had_cmd = true;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         })
         .ok();
@@ -141,6 +164,21 @@ unsafe fn apply_session_command(handles: &[ActiveSessionHandle], cmd: SessionCom
                     if let Ok(cur) = vol.GetMasterVolume() {
                         let next = (cur + delta).clamp(0.0, 1.0);
                         let _ = vol.SetMasterVolume(next, std::ptr::null());
+                    }
+                }
+            }
+        }
+        SessionCommand::SetVolume { pid, volume } => {
+            let next = volume.clamp(0.0, 1.0);
+            for h in handles.iter().filter(|h| h.pid == pid) {
+                if let Some(vol) = &h.volume {
+                    let _ = vol.SetMasterVolume(next, std::ptr::null());
+                    if next > 0.005 {
+                        if let Ok(muted) = vol.GetMute() {
+                            if muted.as_bool() {
+                                let _ = vol.SetMute(false, std::ptr::null());
+                            }
+                        }
                     }
                 }
             }
@@ -160,10 +198,17 @@ unsafe fn apply_session_command(handles: &[ActiveSessionHandle], cmd: SessionCom
 unsafe fn enumerate_active_sessions(
     meta_cache: &mut HashMap<u32, CachedSessionMeta>,
     wic: Option<&IWICImagingFactory>,
-) -> windows::core::Result<Vec<ActiveSessionHandle>> {
+) -> windows::core::Result<(String, Vec<ActiveSessionHandle>)> {
     let enumerator: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+    let device_id = if let Ok(pwstr) = device.GetId() {
+        let s = pwstr.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        s
+    } else {
+        String::new()
+    };
     let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
     let session_enum: IAudioSessionEnumerator = manager.GetSessionEnumerator()?;
     let count = session_enum.GetCount()?;
@@ -244,7 +289,7 @@ unsafe fn enumerate_active_sessions(
         }
     }
 
-    Ok(by_pid.into_values().collect())
+    Ok((device_id, by_pid.into_values().collect()))
 }
 
 unsafe fn query_process_exe_path(pid: u32) -> Option<String> {

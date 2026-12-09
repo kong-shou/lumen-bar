@@ -170,16 +170,31 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                                     let now = Instant::now();
                                     let tl_changed = raw_pos_ticks != last_raw_pos_ticks
                                         || raw_upd_ticks != last_raw_updated_ticks;
-                                    let has_valid_tl = raw_upd_ticks > VALID_FILETIME_MIN || raw_pos_ticks > 0;
+                                    let has_smtc_timeline = duration_secs > 1.0
+                                        && (raw_upd_ticks > VALID_FILETIME_MIN || raw_pos_ticks > 0);
+                                    let has_valid_tl = raw_upd_ticks > VALID_FILETIME_MIN
+                                        || raw_pos_ticks > 0
+                                        || (last_raw_pos_ticks > 0 && raw_pos_ticks == 0);
                                     if track_changed || (tl_changed && has_valid_tl) {
+                                        let upd_changed = raw_upd_ticks != last_raw_updated_ticks;
+                                        let pos_changed = raw_pos_ticks != last_raw_pos_ticks;
                                         let age_secs = if is_playing
                                             && duration_secs > 1.0
                                             && raw_upd_ticks > VALID_FILETIME_MIN
                                         {
                                             let now_ft = now_utc_filetime_ticks();
-                                            (((now_ft - raw_upd_ticks) as f64) / 10_000_000.0)
-                                                .clamp(0.0, 600.0)
-                                                * playback_rate
+                                            let raw_age = (((now_ft - raw_upd_ticks) as f64)
+                                                / 10_000_000.0)
+                                                .max(0.0);
+                                            if track_changed {
+                                                raw_age.min(600.0) * playback_rate
+                                            } else if pos_changed && !upd_changed {
+                                                // Player updated Position on seek without bumping LastUpdatedTime
+                                                0.0
+                                            } else {
+                                                // Clamp age after in-track seek/update so skewed LastUpdatedTime never overshoots
+                                                raw_age.min(2.5) * playback_rate
+                                            }
                                         } else {
                                             0.0
                                         };
@@ -227,6 +242,7 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                                         active: true,
                                         is_playing,
                                         playback_rate,
+                                        has_smtc_timeline,
                                         title,
                                         artist,
                                         album,
@@ -254,7 +270,7 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                 }
 
                 *shared_bg.lock() = next_snap;
-                thread::sleep(Duration::from_millis(150));
+                thread::sleep(Duration::from_millis(100));
             }
         })
         .ok();

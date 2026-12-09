@@ -1,8 +1,10 @@
 [package]
 name = "lumen-bar"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Ultra-lightweight Windows 11 taskbar optical audio spectrum & media strip"
+repository = "https://github.com/kong-shou/lumen-bar"
+homepage = "https://github.com/kong-shou/lumen-bar"
 license = "MIT"
 readme = "README.md"
 keywords = ["windows", "taskbar", "audio", "spectrum", "visualizer"]
@@ -40,6 +42,7 @@ features = [
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",
+    "Win32_Globalization",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Accessibility",
     "Win32_Graphics_Direct2D",

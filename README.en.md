@@ -6,6 +6,7 @@
     <img src="https://img.shields.io/badge/OS-Windows%2011-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 11" />
     <img src="https://img.shields.io/badge/Rust-2021-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
     <img src="https://img.shields.io/badge/Render-Direct2D%20%2B%20DComp-6C5CE7?style=flat-square" alt="Direct2D + DirectComposition" />
+    <a href="https://github.com/kong-shou/lumen-bar/releases"><img src="https://img.shields.io/github/v/release/kong-shou/lumen-bar?style=flat-square&color=FF6B9D" alt="Latest Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License" /></a>
   </p>
   <p><a href="README.md">简体中文</a> · English</p>
@@ -15,29 +16,32 @@
 ![LumenBar Preview](docs/preview.gif)
 -->
 
-LumenBar is a native Windows desktop tool built purely in **Rust** with **Win32, Direct3D 11, Direct2D 1, and DirectComposition**. It docks cleanly inside the left blank region of the Windows 11 taskbar to render real-time audio spectrum visuals, per-app volume pills, SMTC media controls, and synchronized single-line scrolling lyrics.
+LumenBar is a native Windows desktop tool built purely in **Rust** with **Win32, Direct3D 11, Direct2D 1, and DirectComposition**. It docks cleanly inside blank regions of the Windows 11 taskbar to render real-time audio spectrum visuals, optical border playback progress, custom backgrounds, per-app volume pills, SMTC media controls, and synchronized word-by-word karaoke lyrics.
 
 ---
 
 ## Features
 
-- **Native Taskbar Integration**
-  - Detects the left blank bounds of `Shell_TrayWnd` via UI Automation, adapts to DPI scaling and light/dark taskbar themes, and hides automatically when fullscreen apps are active.
-- **3 Layout Modes with Morph Transitions**
-  - **Standard**: Full strip with album art, track info, 48-band spectrum, controls, and audio source drawer trigger.
-  - **OpticalFocus**: Highlights album art and the spectrum stage at rest, smoothly revealing controls on hover or track change.
-  - **Compact**: Minimal taskbar footprint that reuses the title slot when inline lyrics are enabled.
-- **4 Optical Spectrum Styles & 4 Color Themes**
-  - Styles: **PrismBars**, **AuroraWave**, **OpticalFilaments**, and **StardustMatrix**.
-  - Themes: **AutoAlbum** (adaptive album art palette), **StarlightGold**, **AuroraPrism**, and **AmberGlass**, paired with a beat-reactive outer halo and rim.
-- **Per-App Audio Source Drawer**
-  - Computes 48 frequency bands via WASAPI Loopback + 2048-pt FFT (`rustfft`) and enumerates active audio sessions (`IAudioSessionManager2`) with hysteresis and hover-locked ordering to eliminate jitter.
-  - Scroll over any session pill to adjust volume (`±5%`) or click to mute/unmute.
-- **NetEase Cloud Music Single-Line Bilingual Lyrics**
-  - Combines WinRT SMTC playback tracking with local NetEase queue matching (`playingList`), remote fallback lookup, and disk caching.
-  - Switchable between **Off**, **InlineSubtitle** (inside the strip), and **FloatingAbove** (click-through overlay above the bar), with quick `-0.5s` / `0.0s` / `+0.5s` timeline nudges.
-- **Zero WebView / Zero Runtime Bloat**
-  - Uses pure GPU Direct2D rendering and a custom opaque Direct2D control menu; standalone release binary is ~1.8 MB.
+- **Native Taskbar Integration (Centered, Left-Aligned & Multi-Monitor)**
+  - Detects available blank spans on both primary (`Shell_TrayWnd`) and secondary (`Shell_SecondaryTrayWnd`) monitors via UI Automation, supporting **Auto / Dock Left / Dock Right** alignment and monitor switching.
+  - Adapts automatically to DPI scaling and light/dark taskbar themes, hiding when fullscreen apps are active.
+- **3 Layout Modes with Smooth Morph Transitions**
+  - **Standard**: Full strip with album art, track info, spectrum stage, transport controls, and audio source drawer trigger.
+  - **OpticalFocus**: Showcases artwork and the spectrum stage at rest, smoothly revealing controls on hover or track changes.
+  - **Compact**: Minimal footprint that reuses the title slot when inline lyrics are enabled.
+- **6 Optical Spectrum Styles, Detail Controls & Border Progress**
+  - Styles: **PrismBars**, **AuroraWave**, **OpticalFilaments**, **StardustMatrix**, **LiquidGlassWave**, and **PulseLine**.
+  - Includes **Gain/Sensitivity (`0.50x ~ 1.80x`)**, toggleable **Glass Reflection**, standby breathing shimmer, and an optical **border progress beam** tracing clockwise along the rounded strip perimeter.
+- **Custom Background Layer**
+  - Includes a built-in adapted panoramic wallpaper (`assets/default-bg.jpg`), or lets you disable it or choose any local PNG/JPG/BMP/WebP image with adjustable opacity (`20% ~ 95%`).
+- **Seamless Audio Hot-Swap & Per-App Source Drawer**
+  - Monitors default output endpoint changes every `350ms` and rebinds WASAPI Loopback automatically when headphones, Bluetooth audio, or display speakers are switched.
+  - Scroll over any app pill to adjust volume (`±5%`) or click to mute/unmute with hover-locked anti-jitter ordering.
+- **Multi-Source Word Karaoke Lyrics & Candidate Reload**
+  - Dedicated support for **NetEase Cloud Music** (`playingList` + YRC word timings + LRC) and **Kugou Music** (local `.krc` decryption + online metadata/duration lookup), plus universal online fallback across **NetEase / Kugou / LrcApi / LRCLIB** for any other media player.
+  - Renders horizontal word-by-word karaoke sweep highlighting in both inline and floating modes, with **Reload / Alt** candidate switching and `±0.5s` timeline nudges.
+- **Auto Bilingual UI & Lightweight Update Checker**
+  - Automatically detects Windows UI language (`Auto / 简体中文 / English`, switchable in menu) and checks `kong-shou/lumen-bar` GitHub Releases on demand.
 
 ---
 
@@ -45,9 +49,9 @@ LumenBar is a native Windows desktop tool built purely in **Rust** with **Win32,
 
 ### Option 1: Download Prebuilt Binary
 
-1. Download `lumen-bar-windows-x64.zip` from [Releases](../../releases).
-2. Extract it anywhere and run `lumen-bar.exe`.
-3. Right-click the strip or system tray icon to customize layout mode, optical style, theme, lyrics mode, or toggle Windows autostart.
+1. Download `lumen-bar-windows-x64.zip` from [Releases](https://github.com/kong-shou/lumen-bar/releases).
+2. Extract anywhere and run `lumen-bar.exe`.
+3. Right-click the strip or system tray icon to open the opaque Direct2D control panel.
 
 ### Option 2: Build from Source
 
@@ -57,7 +61,7 @@ LumenBar is a native Windows desktop tool built purely in **Rust** with **Win32,
 - Visual Studio Build Tools with Windows 10/11 SDK (`rc.exe` for compiling `assets/lumen-bar.rc`)
 
 ```powershell
-git clone https://github.com/<your-username>/lumen-bar.git
+git clone https://github.com/kong-shou/lumen-bar.git
 cd lumen-bar
 
 cargo test --locked
@@ -71,14 +75,13 @@ cargo build --release --locked
 
 | Target / Gesture | Action | Behavior |
 | --- | --- | --- |
-| Album Art / Mode Button | Left Click | Cycle layout mode (`Standard` → `OpticalFocus` → `Compact`) |
-| Spectrum / Style Button | Left Click / Scroll | Cycle 4 optical spectrum styles |
+| Album Art / Mode Button | Left Click | Cycle layout mode (`Standard` → `Optical` → `Compact`) |
+| Spectrum / Style Button | Left Click / Scroll | Cycle 6 optical spectrum styles |
 | Media Buttons | Left Click | Previous / Play-Pause / Next via SMTC |
 | Drawer Button / Tray Icon | Left Click | Toggle inline audio source drawer |
-| Audio Source Pill | Left Click | Mute / unmute process audio session |
-| Audio Source Pill | Mouse Wheel | Adjust process volume (`±5%`) |
+| Audio Source Pill | Left Click / Drag / Scroll | Toggle mute / Slide volume directly / Fine adjust (`±5%`) |
 | Theme Dot | Left Click | Select color theme |
-| Strip / Tray Icon | Right Click | Toggle custom opaque Direct2D control menu |
+| Strip / Tray Icon | Right Click | Toggle opaque optical control menu |
 | Strip Body | `Alt` + Left Drag | Fine-tune horizontal offset in the taskbar blank space |
 
 ---

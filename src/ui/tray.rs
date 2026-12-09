@@ -1,9 +1,11 @@
+use crate::i18n::{tr, ResolvedLang};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::CreateBitmap;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyIcon, GetSystemMetrics, LoadImageW, HICON, ICONINFO, IMAGE_ICON,
@@ -47,6 +49,30 @@ impl TrayIcon {
             let copy_len = tip.len().min(nid.szTip.len() - 1);
             nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
             self.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        }
+    }
+
+    pub fn update_tip(&self, lang: ResolvedLang) {
+        if !self.added {
+            return;
+        }
+        unsafe {
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: 1,
+                uFlags: NIF_TIP,
+                ..Default::default()
+            };
+            let tip_str = tr(
+                lang,
+                "LumenBar · 任务栏光学音频频谱",
+                "LumenBar · Taskbar Optical Audio Spectrum",
+            );
+            let tip: Vec<u16> = tip_str.encode_utf16().collect();
+            let copy_len = tip.len().min(nid.szTip.len() - 1);
+            nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
 }

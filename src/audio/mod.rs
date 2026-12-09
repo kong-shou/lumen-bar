@@ -30,6 +30,7 @@ pub struct SpectrumSnapshot {
     pub rms: f32,
     pub is_silent: bool,
     pub sample_rate: u32,
+    pub device_id: String,
     pub device_name: String,
 }
 
@@ -46,6 +47,7 @@ impl Default for SpectrumSnapshot {
             rms: 0.0,
             is_silent: true,
             sample_rate: 48_000,
+            device_id: String::new(),
             device_name: "默认输出设备".to_string(),
         }
     }
@@ -67,6 +69,7 @@ pub struct AudioSessionInfo {
 #[derive(Debug, Clone)]
 pub enum SessionCommand {
     AdjustVolume { pid: u32, delta: f32 },
+    SetVolume { pid: u32, volume: f32 },
     ToggleMute { pid: u32 },
 }
 

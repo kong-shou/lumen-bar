@@ -1,4 +1,5 @@
 pub mod smtc;
+pub mod uia_progress;
 
 use crate::audio::{AudioSessionInfo, IconBitmap};
 use crate::config::ColorTheme;
@@ -89,6 +90,7 @@ pub struct SmtcSnapshot {
     pub active: bool,
     pub is_playing: bool,
     pub playback_rate: f64,
+    pub has_smtc_timeline: bool,
     pub title: String,
     pub artist: String,
     #[allow(dead_code)]
@@ -110,6 +112,7 @@ impl Default for SmtcSnapshot {
             active: false,
             is_playing: false,
             playback_rate: 1.0,
+            has_smtc_timeline: false,
             title: String::new(),
             artist: String::new(),
             album: String::new(),
@@ -141,6 +144,8 @@ pub struct UnifiedMediaState {
     pub source_id: String,
     pub source_label: String,
     pub is_playing: bool,
+    pub playback_rate: f64,
+    pub has_smtc_timeline: bool,
     pub can_control: bool,
     pub progress: Option<f32>,
     pub position_secs: f64,
@@ -228,6 +233,8 @@ pub fn fuse_media_state(
             source_id: smtc.source_id.clone(),
             source_label: source,
             is_playing: smtc.is_playing,
+            playback_rate: rate,
+            has_smtc_timeline: smtc.has_smtc_timeline,
             can_control: true,
             progress,
             position_secs: pos_secs,
@@ -264,6 +271,8 @@ pub fn fuse_media_state(
             source_id: String::new(),
             source_label: top.app_name.clone(),
             is_playing: !is_silent,
+            playback_rate: 1.0,
+            has_smtc_timeline: false,
             can_control: false,
             progress: None,
             position_secs: 0.0,
@@ -287,6 +296,8 @@ pub fn fuse_media_state(
         source_id: String::new(),
         source_label: "系统音频".to_string(),
         is_playing: !is_silent,
+        playback_rate: 1.0,
+        has_smtc_timeline: false,
         can_control: false,
         progress: None,
         position_secs: 0.0,

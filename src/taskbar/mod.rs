@@ -1,9 +1,10 @@
+use crate::config::DockAlignment;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -21,8 +22,8 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindow,
-    IsWindowVisible,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect,
+    IsWindow, IsWindowVisible,
 };
 
 #[derive(Debug, Clone)]
@@ -38,7 +39,10 @@ pub struct TaskbarGeometry {
     pub dpi_scale: f32,
     pub is_light_theme: bool,
     pub should_hide: bool,
+    #[allow(dead_code)]
     pub hide_reason: &'static str,
+    pub monitor_count: usize,
+    pub active_monitor_idx: usize,
 }
 
 impl Default for TaskbarGeometry {
@@ -65,12 +69,16 @@ impl Default for TaskbarGeometry {
             is_light_theme: false,
             should_hide: false,
             hide_reason: "",
+            monitor_count: 1,
+            active_monitor_idx: 0,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct UiaBlankSpan {
+    tb_hwnd: isize,
+    dock_alignment: DockAlignment,
     safe_left: i32,
     safe_right: i32,
     updated_at: Instant,
@@ -78,12 +86,15 @@ struct UiaBlankSpan {
 
 pub struct TaskbarTracker {
     uia_span: Arc<Mutex<Option<UiaBlankSpan>>>,
+    probe_req: Arc<Mutex<(usize, DockAlignment)>>,
 }
 
 impl TaskbarTracker {
     pub fn new() -> Self {
         let uia_span: Arc<Mutex<Option<UiaBlankSpan>>> = Arc::new(Mutex::new(None));
         let uia_bg = Arc::clone(&uia_span);
+        let probe_req = Arc::new(Mutex::new((0usize, DockAlignment::Auto)));
+        let req_bg = Arc::clone(&probe_req);
 
         thread::Builder::new()
             .name("lumen-taskbar-uia".to_string())
@@ -91,28 +102,63 @@ impl TaskbarTracker {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let uia: Option<IUIAutomation> =
                     CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+                let mut last_req = (usize::MAX, DockAlignment::Auto);
+                let mut last_probe = Instant::now() - Duration::from_secs(10);
                 loop {
-                    if let Some(ref auto) = uia {
-                        if let Some(span) = probe_taskbar_blank_uia(auto) {
-                            *uia_bg.lock() = Some(span);
+                    let cur_req = *req_bg.lock();
+                    if cur_req != last_req || last_probe.elapsed() >= Duration::from_millis(1100) {
+                        last_req = cur_req;
+                        last_probe = Instant::now();
+                        if let Some(ref auto) = uia {
+                            let tbs = enumerate_taskbar_windows();
+                            if !tbs.is_empty() {
+                                let idx = cur_req.0.min(tbs.len() - 1);
+                                let is_primary = idx == 0;
+                                if let Some(span) =
+                                    probe_taskbar_blank_uia(auto, tbs[idx], is_primary, cur_req.1)
+                                {
+                                    *uia_bg.lock() = Some(span);
+                                }
+                            }
                         }
                     }
-                    thread::sleep(Duration::from_millis(1200));
+                    thread::sleep(Duration::from_millis(120));
                 }
             })
             .ok();
 
-        Self { uia_span }
+        Self {
+            uia_span,
+            probe_req,
+        }
     }
 
-    pub fn query(&self, own_hwnd: HWND) -> TaskbarGeometry {
+    pub fn query(
+        &self,
+        own_hwnd: HWND,
+        target_monitor: usize,
+        dock_alignment: DockAlignment,
+    ) -> TaskbarGeometry {
+        *self.probe_req.lock() = (target_monitor, dock_alignment);
+
         unsafe {
-            let tb_hwnd = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null())
-                .unwrap_or_default();
+            let tbs = enumerate_taskbar_windows();
+            if tbs.is_empty() {
+                return TaskbarGeometry {
+                    should_hide: true,
+                    hide_reason: "no_shell_tray",
+                    ..Default::default()
+                };
+            }
+            let monitor_count = tbs.len();
+            let active_monitor_idx = target_monitor.min(monitor_count - 1);
+            let tb_hwnd = tbs[active_monitor_idx];
             if tb_hwnd.is_invalid() || !IsWindow(tb_hwnd).as_bool() {
                 return TaskbarGeometry {
                     should_hide: true,
                     hide_reason: "no_shell_tray",
+                    monitor_count,
+                    active_monitor_idx,
                     ..Default::default()
                 };
             }
@@ -122,6 +168,8 @@ impl TaskbarTracker {
                 return TaskbarGeometry {
                     should_hide: true,
                     hide_reason: "no_shell_tray",
+                    monitor_count,
+                    active_monitor_idx,
                     ..Default::default()
                 };
             }
@@ -142,7 +190,6 @@ impl TaskbarTracker {
             let tb_width = (tb_rect.right - tb_rect.left).max(1);
             let tb_height = (tb_rect.bottom - tb_rect.top).max(1);
 
-            // Detect taskbar auto-hide / off-screen / minimized state
             let tb_visible = IsWindowVisible(tb_hwnd).as_bool();
             let auto_hidden = tb_rect.top >= mon_rect.bottom - 4 || tb_height < 24;
             let fullscreen = is_fullscreen_active(own_hwnd, tb_hwnd, mon_rect);
@@ -159,22 +206,30 @@ impl TaskbarTracker {
 
             let is_light_theme = read_system_uses_light_theme();
 
-            // Determine safe horizontal blank region inside taskbar left area
+            // Fallback bounds before UIA probe arrives
             let pad = (6.0 * dpi_scale).round() as i32;
             let mut safe_left = tb_rect.left + pad;
             let mut safe_right = tb_rect.left + (tb_width * 34 / 100);
 
-            if let Ok(tray_hwnd) = FindWindowExW(tb_hwnd, None, w!("TrayNotifyWnd"), PCWSTR::null()) {
-                if !tray_hwnd.is_invalid() {
-                    let mut tray_rect = RECT::default();
-                    if GetWindowRect(tray_hwnd, &mut tray_rect).is_ok() {
-                        safe_right = safe_right.min(tray_rect.left - pad);
+            if active_monitor_idx == 0 {
+                if let Ok(tray_hwnd) =
+                    FindWindowExW(tb_hwnd, None, w!("TrayNotifyWnd"), PCWSTR::null())
+                {
+                    if !tray_hwnd.is_invalid() {
+                        let mut tray_rect = RECT::default();
+                        if GetWindowRect(tray_hwnd, &mut tray_rect).is_ok() {
+                            safe_right = safe_right.min(tray_rect.left - pad);
+                        }
                     }
                 }
+            } else {
+                safe_right = tb_rect.right - (84.0 * dpi_scale).round() as i32;
             }
 
             if let Some(span) = *self.uia_span.lock() {
-                if span.updated_at.elapsed() < Duration::from_secs(6)
+                if span.tb_hwnd == tb_hwnd.0 as isize
+                    && span.dock_alignment == dock_alignment
+                    && span.updated_at.elapsed() < Duration::from_secs(6)
                     && span.safe_right > span.safe_left + (80.0 * dpi_scale) as i32
                     && span.safe_left >= tb_rect.left
                     && span.safe_right <= tb_rect.right
@@ -198,14 +253,104 @@ impl TaskbarTracker {
                 is_light_theme,
                 should_hide,
                 hide_reason,
+                monitor_count,
+                active_monitor_idx,
             }
         }
     }
 }
 
-unsafe fn probe_taskbar_blank_uia(auto: &IUIAutomation) -> Option<UiaBlankSpan> {
-    let tb_hwnd = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
-    if tb_hwnd.is_invalid() {
+unsafe fn enumerate_taskbar_windows() -> Vec<HWND> {
+    let mut out = Vec::new();
+    if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+        if !primary.is_invalid() && IsWindow(primary).as_bool() {
+            out.push(primary);
+        }
+    }
+
+    let mut secondary: Vec<(i32, HWND)> = Vec::new();
+    let ptr = &mut secondary as *mut Vec<(i32, HWND)>;
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut cls_buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut cls_buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+            if cls == "Shell_SecondaryTrayWnd" {
+                let mut r = RECT::default();
+                let left = if GetWindowRect(hwnd, &mut r).is_ok() {
+                    r.left
+                } else {
+                    0
+                };
+                let vec = &mut *(lparam.0 as *mut Vec<(i32, HWND)>);
+                vec.push((left, hwnd));
+            }
+        }
+        BOOL(1)
+    }
+    let _ = EnumWindows(Some(enum_cb), LPARAM(ptr as isize));
+    secondary.sort_by_key(|(left, _)| *left);
+    for (_, hwnd) in secondary {
+        out.push(hwnd);
+    }
+    out
+}
+
+pub fn select_dock_span(
+    left_span: (i32, i32),
+    right_span: (i32, i32),
+    is_left_aligned: bool,
+    align: DockAlignment,
+    min_preferred: i32,
+) -> (i32, i32) {
+    let left_w = (left_span.1 - left_span.0).max(0);
+    let right_w = (right_span.1 - right_span.0).max(0);
+
+    match align {
+        DockAlignment::LeftBlank => {
+            if left_w >= min_preferred || right_w < min_preferred {
+                left_span
+            } else {
+                right_span
+            }
+        }
+        DockAlignment::RightBlank => {
+            if right_w >= min_preferred || left_w < min_preferred {
+                right_span
+            } else {
+                left_span
+            }
+        }
+        DockAlignment::Auto => {
+            if is_left_aligned {
+                if right_w >= min_preferred {
+                    right_span
+                } else if left_w > right_w {
+                    left_span
+                } else {
+                    right_span
+                }
+            } else if left_w >= min_preferred {
+                left_span
+            } else if right_w > left_w {
+                right_span
+            } else {
+                left_span
+            }
+        }
+    }
+}
+
+unsafe fn probe_taskbar_blank_uia(
+    auto: &IUIAutomation,
+    tb_hwnd: HWND,
+    is_primary: bool,
+    dock_alignment: DockAlignment,
+) -> Option<UiaBlankSpan> {
+    if tb_hwnd.is_invalid() || !IsWindow(tb_hwnd).as_bool() {
         return None;
     }
 
@@ -216,12 +361,18 @@ unsafe fn probe_taskbar_blank_uia(auto: &IUIAutomation) -> Option<UiaBlankSpan> 
     let tb_width = (tb_rect.right - tb_rect.left).max(1);
     let pad = (6.0 * scale).round() as i32;
 
-    let mut tray_left = tb_rect.right - (180.0 * scale) as i32;
-    if let Ok(tray_hwnd) = FindWindowExW(tb_hwnd, None, w!("TrayNotifyWnd"), PCWSTR::null()) {
-        if !tray_hwnd.is_invalid() {
-            let mut tr = RECT::default();
-            if GetWindowRect(tray_hwnd, &mut tr).is_ok() && tr.left > tb_rect.left {
-                tray_left = tr.left;
+    let mut tray_left = if is_primary {
+        tb_rect.right - (180.0 * scale) as i32
+    } else {
+        tb_rect.right - (84.0 * scale) as i32
+    };
+    if is_primary {
+        if let Ok(tray_hwnd) = FindWindowExW(tb_hwnd, None, w!("TrayNotifyWnd"), PCWSTR::null()) {
+            if !tray_hwnd.is_invalid() {
+                let mut tr = RECT::default();
+                if GetWindowRect(tray_hwnd, &mut tr).is_ok() && tr.left > tb_rect.left {
+                    tray_left = tr.left;
+                }
             }
         }
     }
@@ -247,7 +398,6 @@ unsafe fn probe_taskbar_blank_uia(auto: &IUIAutomation) -> Option<UiaBlankSpan> 
         if w <= 4 || h <= 4 || w >= (tb_width * 75 / 100) {
             continue;
         }
-        // Only consider elements inside the main taskbar area (left of TrayNotifyWnd)
         if r.right > tray_left + 4 || r.left < tb_rect.left - 2 {
             continue;
         }
@@ -290,39 +440,45 @@ unsafe fn probe_taskbar_blank_uia(auto: &IUIAutomation) -> Option<UiaBlankSpan> 
         .map(|wr| wr + pad)
         .unwrap_or(tb_rect.left + pad);
 
-    // Determine whether taskbar icons are centered or left-aligned
     let is_left_aligned = start_left
         .map(|sl| sl < tb_rect.left + (110.0 * scale) as i32)
-        .unwrap_or(false);
+        .unwrap_or(!is_primary);
 
-    if is_left_aligned {
-        // Left-aligned taskbar: place to the right of the last taskbar icon up to TrayNotifyWnd
-        let occupied_right = center_or_left_rects
-            .iter()
-            .filter(|r| r.right < tray_left - (40.0 * scale) as i32)
-            .map(|r| r.right)
-            .max()
-            .unwrap_or(left_edge);
-        let s_left = (occupied_right + pad).max(left_edge);
-        let s_right = (tray_left - pad).max(s_left);
-        return Some(UiaBlankSpan {
-            safe_left: s_left,
-            safe_right: s_right,
-            updated_at: Instant::now(),
-        });
-    }
-
-    // Centered Win11 taskbar: find the leftmost centered icon strictly to the right of widgets
+    // Compute left blank span (to the left of the centered block)
     let center_left = center_or_left_rects
         .iter()
         .filter(|r| r.left > left_edge + (40.0 * scale) as i32)
         .map(|r| r.left)
         .min()
         .unwrap_or_else(|| tb_rect.left + (tb_width * 36 / 100));
+    let left_span = (
+        left_edge,
+        (center_left - pad).min(tray_left - pad).max(left_edge),
+    );
 
-    let s_right = (center_left - pad).min(tray_left - pad).max(left_edge);
+    // Compute right blank span (after the rightmost taskbar app icon up to TrayNotifyWnd)
+    let occupied_right = center_or_left_rects
+        .iter()
+        .filter(|r| r.right < tray_left - (40.0 * scale) as i32)
+        .map(|r| r.right)
+        .max()
+        .unwrap_or(left_edge);
+    let r_left = (occupied_right + pad).max(left_edge);
+    let right_span = (r_left, (tray_left - pad).max(r_left));
+
+    let min_preferred = (120.0 * scale).round() as i32;
+    let (s_left, s_right) = select_dock_span(
+        left_span,
+        right_span,
+        is_left_aligned,
+        dock_alignment,
+        min_preferred,
+    );
+
     Some(UiaBlankSpan {
-        safe_left: left_edge,
+        tb_hwnd: tb_hwnd.0 as isize,
+        dock_alignment,
+        safe_left: s_left,
         safe_right: s_right,
         updated_at: Instant::now(),
     })
@@ -344,7 +500,11 @@ unsafe fn is_fullscreen_active(own_hwnd: HWND, tb_hwnd: HWND, monitor_rect: RECT
     let len = GetClassNameW(fg, &mut cls_buf);
     if len > 0 {
         let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
-        if cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
+        if cls == "Progman"
+            || cls == "WorkerW"
+            || cls == "Shell_TrayWnd"
+            || cls == "Shell_SecondaryTrayWnd"
+        {
             return false;
         }
     }
@@ -393,5 +553,36 @@ fn read_system_uses_light_theme() -> bool {
         .is_ok();
         let _ = RegCloseKey(hkey);
         ok && data == 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_dock_span_respects_alignment_and_auto() {
+        let left = (8, 560);
+        let right = (1280, 1740);
+        // Centered taskbar with Auto picks left blank
+        assert_eq!(
+            select_dock_span(left, right, false, DockAlignment::Auto, 120),
+            left
+        );
+        // Left-aligned taskbar with Auto picks right blank
+        assert_eq!(
+            select_dock_span(left, right, true, DockAlignment::Auto, 120),
+            right
+        );
+        // Explicit RightBlank picks right even when centered
+        assert_eq!(
+            select_dock_span(left, right, false, DockAlignment::RightBlank, 120),
+            right
+        );
+        // Explicit LeftBlank with narrow left (<120) falls back to right if wide
+        assert_eq!(
+            select_dock_span((8, 60), right, true, DockAlignment::LeftBlank, 120),
+            right
+        );
     }
 }

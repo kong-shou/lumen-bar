@@ -1,5 +1,6 @@
 use crate::audio::{IconBitmap, SpectrumSnapshot, NUM_BANDS};
 use crate::config::{AppConfig, ColorTheme, LayoutMode, LyricsMode, OpticalStyle};
+use crate::i18n::{tr, ResolvedLang};
 use crate::lyrics::format_single_line_lyric;
 use crate::media::{OpticalPalette, RgbColor, UnifiedMediaState};
 use crate::ui::menu::{menu_wnd_proc, MenuHit, MenuLayout};
@@ -89,8 +90,13 @@ pub struct RenderState<'a> {
     pub custom_bg_enabled: bool,
     pub custom_bg_path: &'a str,
     pub custom_bg_opacity: f32,
+    pub spectrum_sensitivity: f32,
+    pub spectrum_mirror: bool,
+    #[allow(dead_code)]
+    pub lang: ResolvedLang,
     pub status_toast: Option<&'a str>,
     pub toast_alpha: f32,
+    pub dragging_volume_pill: Option<(u32, f32)>,
     pub main_win_rect: (i32, i32, i32, i32),
     pub monitor_bounds: (i32, i32),
 }
@@ -107,6 +113,10 @@ pub struct MenuRenderState<'a> {
     pub dpi_scale: f32,
     pub open_anim_t: f32,
     pub set_foreground: bool,
+    pub lang: ResolvedLang,
+    pub monitor_count: usize,
+    pub active_monitor_idx: usize,
+    pub update_available_ver: Option<&'a str>,
 }
 
 struct ToastOverlay {
@@ -1137,6 +1147,14 @@ impl OpticalRenderer {
             )
         };
         let anim_t = state.lyric_frame.map(|f| f.anim_t).unwrap_or(1.0).clamp(0.0, 1.0);
+        let karaoke_prog = state
+            .lyric_frame
+            .map(|f| f.karaoke_progress.clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let orig_char_end = state
+            .lyric_frame
+            .map(|f| 2 + f.current_text.trim().chars().count())
+            .unwrap_or(0);
         let slide_dist = 9.0 * s;
 
         if state.layout.single_line_text {
@@ -1156,22 +1174,37 @@ impl OpticalRenderer {
                 }
                 let in_a = (anim_t * 1.45).clamp(0.0, 1.0) * alpha;
                 let in_dy = slide_dist * (1.0 - ease_out_back(anim_t));
-                self.draw_marquee_text_offset(
+                self.draw_inline_karaoke_text(
                     &line1,
+                    orig_char_end,
+                    karaoke_prog,
                     &self.title_fmt,
                     rect,
-                    col_a(lyric_base_rgb, 0.96 * in_a),
+                    palette,
+                    lyric_base_rgb,
+                    in_a,
+                    state.is_light_theme,
                     state.time_secs,
                     in_dy,
                     s,
                 );
+            } else if is_lyric_active {
+                self.draw_inline_karaoke_text(
+                    &line1,
+                    orig_char_end,
+                    karaoke_prog,
+                    &self.title_fmt,
+                    rect,
+                    palette,
+                    lyric_base_rgb,
+                    alpha,
+                    state.is_light_theme,
+                    state.time_secs,
+                    0.0,
+                    s,
+                );
             } else {
-                let col = if is_lyric_active {
-                    col_a(lyric_base_rgb, 0.96 * alpha)
-                } else {
-                    primary_col
-                };
-                self.draw_marquee_text_offset(&line1, &self.title_fmt, rect, col, state.time_secs, 0.0, s);
+                self.draw_marquee_text_offset(&line1, &self.title_fmt, rect, primary_col, state.time_secs, 0.0, s);
             }
             return;
         }
@@ -1206,31 +1239,172 @@ impl OpticalRenderer {
             }
             let in_a = (anim_t * 1.45).clamp(0.0, 1.0) * alpha;
             let in_dy = slide_dist * (1.0 - ease_out_back(anim_t));
-            self.draw_marquee_text_offset(
+            self.draw_inline_karaoke_text(
                 &line2,
+                orig_char_end,
+                karaoke_prog,
                 &self.sub_fmt,
                 sub_r,
-                col_a(lyric_base_rgb, 0.96 * in_a),
+                palette,
+                lyric_base_rgb,
+                in_a,
+                state.is_light_theme,
                 state.time_secs * 0.85,
                 in_dy,
                 s,
             );
+        } else if is_lyric_active {
+            self.draw_inline_karaoke_text(
+                &line2,
+                orig_char_end,
+                karaoke_prog,
+                &self.sub_fmt,
+                sub_r,
+                palette,
+                lyric_base_rgb,
+                alpha,
+                state.is_light_theme,
+                state.time_secs * 0.85,
+                0.0,
+                s,
+            );
         } else {
-            let c2 = if is_lyric_active {
-                col_a(lyric_base_rgb, 0.96 * alpha)
-            } else {
-                sub_col
-            };
             self.draw_marquee_text_offset(
                 &line2,
                 &self.sub_fmt,
                 sub_r,
-                c2,
+                sub_col,
                 state.time_secs * 0.85,
                 0.0,
                 s,
             );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_inline_karaoke_text(
+        &self,
+        text: &str,
+        orig_char_end: usize,
+        karaoke_progress: f32,
+        fmt: &IDWriteTextFormat,
+        rect: RectF,
+        palette: &OpticalPalette,
+        base_rgb: RgbColor,
+        alpha: f32,
+        is_light_theme: bool,
+        time_secs: f32,
+        offset_y: f32,
+        s: f32,
+    ) {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return;
+        }
+        let Ok(layout) = self.dwrite_factory.CreateTextLayout(
+            &wide,
+            fmt,
+            10_000.0,
+            rect.height().max(8.0),
+        ) else {
+            return;
+        };
+        let mut metrics = Default::default();
+        if layout.GetMetrics(&mut metrics).is_err() {
+            return;
+        }
+
+        let orig_prefix: String = text.chars().take(orig_char_end).collect();
+        let orig_w = if orig_prefix.is_empty() {
+            metrics.width
+        } else {
+            let ow: Vec<u16> = orig_prefix.encode_utf16().collect();
+            self.dwrite_factory
+                .CreateTextLayout(&ow, fmt, 10_000.0, rect.height().max(8.0))
+                .ok()
+                .and_then(|tl| {
+                    let mut m = Default::default();
+                    tl.GetMetrics(&mut m).ok().map(|_| m.width)
+                })
+                .unwrap_or(metrics.width)
+        };
+
+        let box_w = rect.width();
+        let overflow = metrics.width - box_w;
+        let offset_x = if overflow > 4.0 * s {
+            let speed = 22.0 * s;
+            let travel_t = overflow / speed;
+            let pause_t = 2.0;
+            let cycle = travel_t * 2.0 + pause_t * 2.0;
+            let t = time_secs % cycle;
+            if t < pause_t {
+                0.0
+            } else if t < pause_t + travel_t {
+                -((t - pause_t) * speed)
+            } else if t < pause_t * 2.0 + travel_t {
+                -overflow
+            } else {
+                -(overflow - (t - pause_t * 2.0 - travel_t) * speed)
+            }
+        } else {
+            0.0
+        };
+
+        let dim_col = if is_light_theme {
+            D2D1_COLOR_F { r: 0.25, g: 0.28, b: 0.36, a: 0.72 * alpha }
+        } else {
+            col_a(base_rgb, 0.54 * alpha)
+        };
+        let sung_col = if is_light_theme {
+            col_a(palette.primary, 0.98 * alpha)
+        } else {
+            D2D1_COLOR_F {
+                r: (palette.highlight.r * 0.60 + 0.40).min(1.0),
+                g: (palette.highlight.g * 0.60 + 0.40).min(1.0),
+                b: (palette.highlight.b * 0.60 + 0.40).min(1.0),
+                a: 0.98 * alpha,
+            }
+        };
+
+        self.d2d_ctx
+            .PushAxisAlignedClip(&to_d2d_rect(rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        if let Ok(db) = self.d2d_rt.CreateSolidColorBrush(&dim_col, None) {
+            self.d2d_ctx.DrawTextLayout(
+                D2D_POINT_2F {
+                    x: rect.left + offset_x,
+                    y: rect.top + offset_y,
+                },
+                &layout,
+                &db,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+
+        let sweep_right = (rect.left + offset_x + orig_w * karaoke_progress.clamp(0.0, 1.0))
+            .min(rect.right);
+        if sweep_right > rect.left + 0.5 {
+            let sweep_clip = D2D_RECT_F {
+                left: rect.left,
+                top: rect.top,
+                right: sweep_right,
+                bottom: rect.bottom,
+            };
+            self.d2d_ctx
+                .PushAxisAlignedClip(&sweep_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if let Ok(sb) = self.d2d_rt.CreateSolidColorBrush(&sung_col, None) {
+                self.d2d_ctx.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: rect.left + offset_x,
+                        y: rect.top + offset_y,
+                    },
+                    &layout,
+                    &sb,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+            self.d2d_ctx.PopAxisAlignedClip();
+        }
+        self.d2d_ctx.PopAxisAlignedClip();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1314,18 +1488,20 @@ impl OpticalRenderer {
         let mut peaks = [0.0f32; NUM_BANDS];
         let mut trails = [0.0f32; NUM_BANDS];
 
+        let sens = state.spectrum_sensitivity.clamp(0.50, 1.80);
         for i in 0..bands_n {
             let src = ((i as f32 / bands_n as f32) * NUM_BANDS as f32) as usize;
             let idx = src.min(NUM_BANDS - 1);
-            // Gentle idle ambient shimmer when silent so the optical baseline looks alive
+            // Gentle idle breathing shimmer when silent so standby mode feels alive
             let idle_wave = if state.spectrum.is_silent {
-                0.045 + 0.025 * (state.time_secs * 1.8 + i as f32 * 0.35).sin().abs()
+                let breath = 0.5 + 0.5 * (state.time_secs * 1.15).sin();
+                0.04 + (0.03 + 0.025 * breath) * (state.time_secs * 1.8 + i as f32 * 0.35).sin().abs()
             } else {
                 0.0
             };
-            sampled[i] = state.spectrum.bands[idx].max(idle_wave);
-            peaks[i] = state.spectrum.peaks[idx].max(sampled[i]);
-            trails[i] = state.spectrum.trails[idx].max(sampled[i]);
+            sampled[i] = (state.spectrum.bands[idx] * sens).clamp(0.0, 1.0).max(idle_wave);
+            peaks[i] = (state.spectrum.peaks[idx] * sens).clamp(0.0, 1.0).max(sampled[i]);
+            trails[i] = (state.spectrum.trails[idx] * sens).clamp(0.0, 1.0).max(sampled[i]);
         }
 
         self.d2d_ctx.PushAxisAlignedClip(
@@ -1379,6 +1555,31 @@ impl OpticalRenderer {
                     s,
                 );
             }
+            OpticalStyle::LiquidGlassWave => {
+                self.draw_style_liquid_glass_wave(
+                    rect,
+                    &sampled[..bands_n],
+                    palette,
+                    state.spectrum.bass_energy,
+                    state.time_secs,
+                    s,
+                );
+            }
+            OpticalStyle::PulseLine => {
+                self.draw_style_pulse_line(
+                    rect,
+                    &sampled[..bands_n],
+                    &state.spectrum.history,
+                    palette,
+                    state.spectrum.bass_energy,
+                    state.time_secs,
+                    s,
+                );
+            }
+        }
+
+        if state.spectrum_mirror {
+            self.draw_spectrum_reflection(rect, &sampled[..bands_n], palette, s);
         }
 
         self.d2d_ctx.PopAxisAlignedClip();
@@ -1790,6 +1991,192 @@ impl OpticalRenderer {
         }
     }
 
+    /// Style 5: Liquid Glass Wave — layered translucent refractive wave ribbons + caustic rim.
+    unsafe fn draw_style_liquid_glass_wave(
+        &self,
+        rect: RectF,
+        bands: &[f32],
+        palette: &OpticalPalette,
+        bass: f32,
+        time_secs: f32,
+        s: f32,
+    ) {
+        let n = bands.len();
+        if n < 3 {
+            return;
+        }
+        let step_x = rect.width() / (n - 1) as f32;
+        let max_h = (rect.height() - 6.0 * s).max(6.0);
+
+        for (layer, (speed, phase, amp_scale, alpha, col_mix)) in [
+            (1.1f32, 0.0f32, 0.72f32, 0.34f32, 0.0f32),
+            (-1.6, 1.4, 0.88, 0.48, 0.5),
+            (2.2, 2.7, 1.00, 0.62, 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut upper = Vec::with_capacity(n);
+            for i in 0..n {
+                let x = rect.left + i as f32 * step_x;
+                let ripple = 0.08 * (time_secs * speed + i as f32 * 0.42 + phase).sin();
+                let amp = (bands[i] * amp_scale + ripple.max(0.0)).clamp(0.05, 1.0);
+                upper.push(D2D_POINT_2F {
+                    x,
+                    y: rect.bottom - 2.0 * s - amp * max_h,
+                });
+            }
+            let lower: Vec<D2D_POINT_2F> = (0..n)
+                .map(|i| D2D_POINT_2F {
+                    x: rect.left + i as f32 * step_x,
+                    y: rect.bottom - 1.5 * s,
+                })
+                .collect();
+
+            if let Ok(geom) = build_symmetric_wave_geometry(&self.d2d_factory, &upper, &lower) {
+                let c0 = lerp_rgb(palette.primary, palette.secondary, col_mix);
+                let c1 = lerp_rgb(palette.secondary, palette.highlight, col_mix * 0.8);
+                if let Ok(grad) = self.create_linear_brush(
+                    D2D_POINT_2F { x: rect.left, y: rect.top },
+                    D2D_POINT_2F { x: rect.right, y: rect.bottom },
+                    col_a(c0, alpha + bass * 0.14),
+                    col_a(c1, alpha * 0.75 + bass * 0.12),
+                ) {
+                    self.d2d_ctx.FillGeometry(&geom, &grad, None);
+                }
+            }
+
+            if layer == 2 {
+                if let Ok(edge) = build_open_spline(&self.d2d_factory, &upper) {
+                    if let Ok(eb) = self.create_linear_brush(
+                        D2D_POINT_2F { x: rect.left, y: rect.top },
+                        D2D_POINT_2F { x: rect.right, y: rect.top },
+                        col_a(palette.highlight, 0.90),
+                        col_a(palette.primary, 0.90),
+                    ) {
+                        self.d2d_ctx
+                            .DrawGeometry(&edge, &eb, (1.4 + bass * 0.6) * s, Some(&self.round_stroke));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Style 6: Pulse Line — oscilloscope optical heartbeat beam + phosphor trails + peak nodes.
+    unsafe fn draw_style_pulse_line(
+        &self,
+        rect: RectF,
+        bands: &[f32],
+        history: &[[f32; NUM_BANDS]; 4],
+        palette: &OpticalPalette,
+        bass: f32,
+        time_secs: f32,
+        s: f32,
+    ) {
+        let n = bands.len();
+        if n < 3 {
+            return;
+        }
+        let step_x = rect.width() / (n - 1) as f32;
+        let mid_y = rect.top + rect.height() * 0.52;
+        let half_h = (rect.height() * 0.42).max(4.0);
+
+        for (h_idx, hist_alpha) in [(2usize, 0.18f32), (1usize, 0.34f32)] {
+            let pts: Vec<D2D_POINT_2F> = (0..n)
+                .map(|i| {
+                    let src = ((i as f32 / n as f32) * NUM_BANDS as f32) as usize;
+                    let val = history[h_idx][src.min(NUM_BANDS - 1)];
+                    let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                    D2D_POINT_2F {
+                        x: rect.left + i as f32 * step_x,
+                        y: mid_y - sign * val * half_h,
+                    }
+                })
+                .collect();
+            if let Ok(geom) = build_open_spline(&self.d2d_factory, &pts) {
+                if let Ok(b) = self
+                    .d2d_rt
+                    .CreateSolidColorBrush(&col_a(palette.secondary, hist_alpha), None)
+                {
+                    self.d2d_ctx
+                        .DrawGeometry(&geom, &b, 1.1 * s, Some(&self.round_stroke));
+                }
+            }
+        }
+
+        let live_pts: Vec<D2D_POINT_2F> = (0..n)
+            .map(|i| {
+                let wave_mod = (i as f32 * 0.85 + time_secs * 4.5).sin();
+                let amp = bands[i].clamp(0.03, 1.0) * wave_mod;
+                D2D_POINT_2F {
+                    x: rect.left + i as f32 * step_x,
+                    y: mid_y - amp * half_h,
+                }
+            })
+            .collect();
+        if let Ok(geom) = build_open_spline(&self.d2d_factory, &live_pts) {
+            if let Ok(bloom) = self.create_linear_brush(
+                D2D_POINT_2F { x: rect.left, y: mid_y },
+                D2D_POINT_2F { x: rect.right, y: mid_y },
+                col_a(palette.primary, 0.32 + bass * 0.25),
+                col_a(palette.highlight, 0.36 + bass * 0.25),
+            ) {
+                self.d2d_ctx
+                    .DrawGeometry(&geom, &bloom, (3.2 + bass * 1.4) * s, Some(&self.round_stroke));
+            }
+            if let Ok(core) = self.create_linear_brush(
+                D2D_POINT_2F { x: rect.left, y: mid_y },
+                D2D_POINT_2F { x: rect.right, y: mid_y },
+                col_a(palette.primary, 0.96),
+                col_a(palette.highlight, 0.98),
+            ) {
+                self.d2d_ctx
+                    .DrawGeometry(&geom, &core, 1.55 * s, Some(&self.round_stroke));
+            }
+        }
+    }
+
+    /// Subtle inverted glass floor reflection along the bottom 22% of the spectrum canvas.
+    unsafe fn draw_spectrum_reflection(
+        &self,
+        rect: RectF,
+        bands: &[f32],
+        palette: &OpticalPalette,
+        s: f32,
+    ) {
+        let n = bands.len();
+        if n < 2 {
+            return;
+        }
+        let refl_h = (rect.height() * 0.22).max(4.0 * s);
+        let top = rect.bottom - refl_h;
+        let step_w = rect.width() / n as f32;
+        for (i, &val) in bands.iter().enumerate() {
+            let amp = val.clamp(0.0, 1.0);
+            if amp <= 0.14 {
+                continue;
+            }
+            let x0 = rect.left + i as f32 * step_w + 0.5 * s;
+            let x1 = (x0 + step_w - 1.0 * s).max(x0 + 1.0);
+            let h = amp * refl_h * 0.85;
+            let c = lerp_rgb(palette.primary, palette.secondary, i as f32 / (n - 1) as f32);
+            if let Ok(rb) = self
+                .d2d_rt
+                .CreateSolidColorBrush(&col_a(c, 0.13 * amp), None)
+            {
+                self.d2d_ctx.FillRectangle(
+                    &D2D_RECT_F {
+                        left: x0,
+                        top: rect.bottom - h,
+                        right: x1,
+                        bottom: rect.bottom.min(top + refl_h),
+                    },
+                    &rb,
+                );
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_transport_btn(
         &self,
@@ -2035,16 +2422,33 @@ impl OpticalRenderer {
             );
         }
 
-        // Draw active audio source pills (wheel = adjust volume, click = mute)
+        // Draw active audio source pills (drag = slide volume, wheel = adjust volume, click = mute)
         for pill in &state.layout.source_pills {
-            let hovered = state.hovered == HitTarget::SourcePill(pill.pid);
+            let dragging_vol = state.dragging_volume_pill.and_then(|(dpid, vol)| {
+                if dpid == pill.pid {
+                    Some(vol.clamp(0.0, 1.0))
+                } else {
+                    None
+                }
+            });
+            let is_dragging = dragging_vol.is_some();
+            let hovered = is_dragging || state.hovered == HitTarget::SourcePill(pill.pid);
+            let display_vol = dragging_vol.unwrap_or(pill.volume).clamp(0.0, 1.0);
+            let display_muted = pill.muted && !(is_dragging && display_vol > 0.005);
+
             let rr = D2D1_ROUNDED_RECT {
                 rect: to_d2d_rect(pill.rect),
                 radiusX: 5.0 * s,
                 radiusY: 5.0 * s,
             };
-            let bg_a = if hovered { 0.28 } else { 0.14 };
-            let pill_bg = if pill.muted {
+            let bg_a = if is_dragging {
+                0.34
+            } else if hovered {
+                0.28
+            } else {
+                0.14
+            };
+            let pill_bg = if display_muted {
                 D2D1_COLOR_F { r: 0.9, g: 0.25, b: 0.35, a: bg_a }
             } else {
                 col_a(palette.primary, bg_a)
@@ -2053,39 +2457,116 @@ impl OpticalRenderer {
                 self.d2d_ctx.FillRoundedRectangle(&rr, &b);
             }
 
-            // Live peak meter bar along bottom of pill
-            let meter_w = (pill.rect.width() - 6.0 * s) * pill.volume.clamp(0.0, 1.0);
+            // Horizontal slider volume wash when hovering or dragging
+            if (is_dragging || hovered) && !display_muted && display_vol > 0.008 {
+                let fill_w = (pill.rect.width() - 2.0 * s) * display_vol;
+                if fill_w > 1.5 * s {
+                    let fill_rect = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: pill.rect.left + 1.0 * s,
+                            top: pill.rect.top + 1.0 * s,
+                            right: pill.rect.left + 1.0 * s + fill_w,
+                            bottom: pill.rect.bottom - 1.0 * s,
+                        },
+                        radiusX: (fill_w * 0.5).min(4.0 * s),
+                        radiusY: 4.0 * s,
+                    };
+                    let wash_col = lerp_rgb(palette.primary, palette.highlight, display_vol);
+                    let wash_a = if is_dragging { 0.30 } else { 0.13 };
+                    if let Ok(wb) = self.d2d_rt.CreateSolidColorBrush(&col_a(wash_col, wash_a), None) {
+                        self.d2d_ctx.FillRoundedRectangle(&fill_rect, &wb);
+                    }
+                }
+            }
+
+            if is_dragging {
+                if let Ok(bb) = self
+                    .d2d_rt
+                    .CreateSolidColorBrush(&col_a(palette.highlight, 0.72), None)
+                {
+                    self.d2d_ctx.DrawRoundedRectangle(&rr, &bb, 1.0 * s, None);
+                }
+            }
+
+            // Live volume slider / peak meter bar along bottom of pill
+            let track_left = pill.rect.left + 3.0 * s;
+            let track_right = (pill.rect.right - 3.0 * s).max(track_left + 1.0);
+            let track_w = track_right - track_left;
+            let meter_w = track_w * display_vol;
             let meter_y = pill.rect.bottom - 3.5 * s;
+            let stroke_w = if is_dragging {
+                3.0 * s
+            } else if hovered {
+                2.5 * s
+            } else {
+                2.0 * s
+            };
             if let Ok(tb) = self.d2d_rt.CreateSolidColorBrush(
-                &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.16 },
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: if is_dragging { 0.28 } else { 0.16 },
+                },
                 None,
             ) {
                 self.d2d_ctx.DrawLine(
-                    D2D_POINT_2F { x: pill.rect.left + 3.0 * s, y: meter_y },
-                    D2D_POINT_2F { x: pill.rect.right - 3.0 * s, y: meter_y },
+                    D2D_POINT_2F { x: track_left, y: meter_y },
+                    D2D_POINT_2F { x: track_right, y: meter_y },
                     &tb,
-                    2.0 * s,
+                    stroke_w,
                     Some(&self.round_stroke),
                 );
             }
-            if !pill.muted && meter_w > 1.0 {
-                let meter_col = lerp_rgb(palette.primary, palette.highlight, pill.peak.clamp(0.0, 1.0));
+            let meter_col = lerp_rgb(palette.primary, palette.highlight, pill.peak.clamp(0.0, 1.0));
+            if !display_muted && meter_w > 1.0 {
                 if let Ok(mb) = self.d2d_rt.CreateSolidColorBrush(&col_a(meter_col, 0.95), None) {
                     self.d2d_ctx.DrawLine(
-                        D2D_POINT_2F { x: pill.rect.left + 3.0 * s, y: meter_y },
-                        D2D_POINT_2F { x: pill.rect.left + 3.0 * s + meter_w, y: meter_y },
+                        D2D_POINT_2F { x: track_left, y: meter_y },
+                        D2D_POINT_2F { x: track_left + meter_w, y: meter_y },
                         &mb,
-                        2.0 * s,
+                        stroke_w,
                         Some(&self.round_stroke),
                     );
                 }
             }
 
+            // Interactive slider thumb dot while hovering or dragging
+            if hovered {
+                let thumb_x = track_left + meter_w;
+                if is_dragging {
+                    let halo = D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: thumb_x, y: meter_y },
+                        radiusX: 5.0 * s,
+                        radiusY: 5.0 * s,
+                    };
+                    if let Ok(hb) = self
+                        .d2d_rt
+                        .CreateSolidColorBrush(&col_a(palette.highlight, 0.30), None)
+                    {
+                        self.d2d_ctx.FillEllipse(&halo, &hb);
+                    }
+                }
+                let thumb = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: thumb_x, y: meter_y },
+                    radiusX: if is_dragging { 3.2 * s } else { 2.3 * s },
+                    radiusY: if is_dragging { 3.2 * s } else { 2.3 * s },
+                };
+                let thumb_col = if display_muted {
+                    D2D1_COLOR_F { r: 0.95, g: 0.45, b: 0.55, a: 0.95 }
+                } else {
+                    D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.98 }
+                };
+                if let Ok(kb) = self.d2d_rt.CreateSolidColorBrush(&thumb_col, None) {
+                    self.d2d_ctx.FillEllipse(&thumb, &kb);
+                }
+            }
+
             // Source label + volume percentage
-            let txt = if pill.muted {
+            let txt = if display_muted {
                 format!("× {}", pill.app_name)
             } else {
-                format!("{} {}%", pill.app_name, (pill.volume * 100.0).round() as i32)
+                format!("{} {}%", pill.app_name, (display_vol * 100.0).round() as i32)
             };
             let txt_col = if state.is_light_theme {
                 D2D1_COLOR_F { r: 0.1, g: 0.12, b: 0.15, a: 0.92 }
@@ -2304,7 +2785,8 @@ impl OpticalRenderer {
                     D2D1_COLOR_F { r: 0.96, g: 0.97, b: 1.0, a: 1.0 }
                 };
                 if let Ok(tb) = self.d2d_rt.CreateSolidColorBrush(&title_col, None) {
-                    let title_w: Vec<u16> = "LumenBar · 光学控制".encode_utf16().collect();
+                    let title_txt = tr(ms.lang, "LumenBar · 光学控制", "LumenBar · Optical Control");
+                    let title_w: Vec<u16> = title_txt.encode_utf16().collect();
                     let tr = D2D_RECT_F {
                         left: hr.left + emblem_sz + 7.0 * s,
                         top: hr.top,
@@ -2345,7 +2827,25 @@ impl OpticalRenderer {
                             DWRITE_MEASURING_MODE_NATURAL,
                         );
                     }
-                    let off_lbl: Vec<u16> = "时间轴偏移".encode_utf16().collect();
+                    let sens_lbl_txt = tr(ms.lang, "灵敏度", "Gain");
+                    let sens_w: Vec<u16> = sens_lbl_txt.encode_utf16().collect();
+                    let sr = D2D_RECT_F {
+                        left: ms.layout.sensitivity_label_rect.left,
+                        top: ms.layout.sensitivity_label_rect.top + slide_y,
+                        right: ms.layout.sensitivity_label_rect.right,
+                        bottom: ms.layout.sensitivity_label_rect.bottom + slide_y,
+                    };
+                    self.d2d_ctx.DrawText(
+                        &sens_w,
+                        &self.menu_row_fmt,
+                        &sr,
+                        &sb,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+
+                    let off_lbl: Vec<u16> =
+                        tr(ms.lang, "时间轴偏移", "Timing Offset").encode_utf16().collect();
                     let or = D2D_RECT_F {
                         left: ms.layout.offset_label_rect.left,
                         top: ms.layout.offset_label_rect.top + slide_y,
@@ -2361,7 +2861,12 @@ impl OpticalRenderer {
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
                     let pct = (ms.cfg.custom_bg_opacity * 100.0).round() as i32;
-                    let bg_lbl: Vec<u16> = format!("背景浓度 {pct}%").encode_utf16().collect();
+                    let bg_lbl_txt = if ms.lang == ResolvedLang::Zh {
+                        format!("背景浓度 {pct}%")
+                    } else {
+                        format!("Opacity {pct}%")
+                    };
+                    let bg_lbl: Vec<u16> = bg_lbl_txt.encode_utf16().collect();
                     let br = D2D_RECT_F {
                         left: ms.layout.bg_opacity_label_rect.left,
                         top: ms.layout.bg_opacity_label_rect.top + slide_y,
@@ -2408,24 +2913,20 @@ impl OpticalRenderer {
                     let is_selected = match chip.hit {
                         MenuHit::Mode(m) => ms.cfg.layout_mode == m,
                         MenuHit::Style(st) => ms.cfg.optical_style == st,
+                        MenuHit::ToggleMirror => ms.cfg.spectrum_mirror,
                         MenuHit::Theme(th) => ms.cfg.color_theme == th,
                         MenuHit::Lyrics(lm) => ms.cfg.lyrics_mode == lm,
                         MenuHit::ToggleTranslation => ms.cfg.show_lyric_translation,
                         MenuHit::BgOff => !ms.cfg.custom_bg_enabled,
                         MenuHit::BgSample => ms.cfg.custom_bg_enabled && ms.cfg.custom_bg_path.is_empty(),
                         MenuHit::BgPickFile => ms.cfg.custom_bg_enabled && !ms.cfg.custom_bg_path.is_empty(),
+                        MenuHit::Dock(d) => ms.cfg.dock_alignment == d,
                         MenuHit::ToggleDrawer => ms.cfg.inline_drawer_open,
                         MenuHit::ToggleAutoStart => ms.cfg.auto_start,
+                        MenuHit::CheckUpdate => ms.update_available_ver.is_some(),
                         _ => false,
                     };
-                    let is_row = matches!(
-                        chip.hit,
-                        MenuHit::ToggleTranslation
-                            | MenuHit::ToggleDrawer
-                            | MenuHit::ResetOffset
-                            | MenuHit::ToggleAutoStart
-                            | MenuHit::Exit
-                    );
+                    let is_row = false;
                     let is_exit = matches!(chip.hit, MenuHit::Exit);
 
                     let chip_rr = D2D1_ROUNDED_RECT {
@@ -2635,11 +3136,34 @@ impl OpticalRenderer {
                         }
                     } else {
                         let dyn_label: String;
-                        let label_str = if matches!(chip.hit, MenuHit::LyricOffsetReset) {
-                            dyn_label = format!("{:+.1}s", ms.cfg.lyrics_offset_ms as f32 / 1000.0);
-                            dyn_label.as_str()
-                        } else {
-                            chip.label
+                        let label_str = match chip.hit {
+                            MenuHit::LyricOffsetReset => {
+                                dyn_label = format!("{:+.1}s", ms.cfg.lyrics_offset_ms as f32 / 1000.0);
+                                dyn_label.as_str()
+                            }
+                            MenuHit::SensitivityReset => {
+                                dyn_label = format!("{:.1}x", ms.cfg.spectrum_sensitivity);
+                                dyn_label.as_str()
+                            }
+                            MenuHit::CycleMonitor => {
+                                dyn_label = format!(
+                                    "{} {}/{}",
+                                    tr(ms.lang, "屏幕", "Display"),
+                                    ms.active_monitor_idx + 1,
+                                    ms.monitor_count.max(1)
+                                );
+                                dyn_label.as_str()
+                            }
+                            MenuHit::CycleLanguage => ms.cfg.ui_language.chip_label(ms.lang),
+                            MenuHit::CheckUpdate => {
+                                if let Some(ver) = ms.update_available_ver {
+                                    dyn_label = format!("{} {ver}", tr(ms.lang, "更新", "New"));
+                                    dyn_label.as_str()
+                                } else {
+                                    chip.label
+                                }
+                            }
+                            _ => chip.label,
                         };
                         if let Ok(tb) = self.d2d_rt.CreateSolidColorBrush(&text_col, None) {
                             let wide: Vec<u16> = label_str.encode_utf16().collect();
@@ -2916,8 +3440,10 @@ impl OpticalRenderer {
                     let out_alpha = (1.0 - anim_t * 1.25).clamp(0.0, 1.0);
                     let out_dy = -slide_dist * ease_out_cubic(anim_t);
                     if out_alpha > 0.01 {
+                        let prev_orig_len = lyr.prev_text.as_deref().map(|t| t.trim().len()).unwrap_or(0);
                         self.draw_single_floating_line(
                             prev_line,
+                            prev_orig_len,
                             1.0,
                             out_dy,
                             out_alpha,
@@ -2945,7 +3471,8 @@ impl OpticalRenderer {
             };
             self.draw_single_floating_line(
                 &cur_combined,
-                lyr.progress,
+                lyr.current_text.trim().len(),
+                lyr.karaoke_progress,
                 in_dy,
                 in_alpha,
                 win_w as f32,
@@ -2999,7 +3526,8 @@ impl OpticalRenderer {
     unsafe fn draw_single_floating_line(
         &self,
         text: &str,
-        progress: f32,
+        orig_byte_len: usize,
+        karaoke_progress: f32,
         offset_y: f32,
         alpha: f32,
         win_w: f32,
@@ -3014,6 +3542,8 @@ impl OpticalRenderer {
             return;
         }
         let text_w = self.measure_lyric_width(text, s);
+        let orig_slice = text.get(..orig_byte_len.min(text.len())).unwrap_or(text);
+        let orig_w = self.measure_lyric_width(orig_slice, s).min(text_w);
         let box_rect = RectF::new(8.0 * s, 2.0 * s, (win_w - 8.0 * s).max(16.0 * s), (win_h - 2.0 * s).max(16.0 * s));
 
         let shadow_col = D2D1_COLOR_F {
@@ -3108,9 +3638,9 @@ impl OpticalRenderer {
             );
         }
 
-        // Pass 2: Karaoke optical sweep clipped to progress
+        // Pass 2: Word-by-word karaoke optical sweep across the original lyric portion
         let text_left = ((win_w - text_w) * 0.5).max(r.left);
-        let sweep_right = (text_left + text_w * progress.clamp(0.0, 1.0)).min(r.right);
+        let sweep_right = (text_left + orig_w * karaoke_progress.clamp(0.0, 1.0)).min(r.right);
         if sweep_right > text_left + 1.0 {
             let sweep_clip = D2D_RECT_F {
                 left: text_left,

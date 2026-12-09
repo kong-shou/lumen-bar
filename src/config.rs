@@ -1,3 +1,4 @@
+use crate::i18n::{tr, ResolvedLang, UiLanguage};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -10,17 +11,12 @@ use windows::Win32::System::Registry::{
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const AUTOSTART_VALUE_NAME: &str = "LumenBar";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LayoutMode {
+    #[default]
     Standard,
     OpticalFocus,
     Compact,
-}
-
-impl Default for LayoutMode {
-    fn default() -> Self {
-        Self::Standard
-    }
 }
 
 impl LayoutMode {
@@ -33,11 +29,16 @@ impl LayoutMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
+        self.label_i18n(ResolvedLang::Zh)
+    }
+
+    pub fn label_i18n(self, lang: ResolvedLang) -> &'static str {
         match self {
-            Self::Standard => "标准平铺",
-            Self::OpticalFocus => "光学主角",
-            Self::Compact => "极简紧凑",
+            Self::Standard => tr(lang, "标准平铺", "Standard"),
+            Self::OpticalFocus => tr(lang, "光学主角", "Optical"),
+            Self::Compact => tr(lang, "极简紧凑", "Compact"),
         }
     }
 
@@ -51,18 +52,15 @@ impl LayoutMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum OpticalStyle {
+    #[default]
     PrismBars,
     AuroraWave,
     OpticalFilaments,
     StardustMatrix,
-}
-
-impl Default for OpticalStyle {
-    fn default() -> Self {
-        Self::PrismBars
-    }
+    LiquidGlassWave,
+    PulseLine,
 }
 
 impl OpticalStyle {
@@ -72,32 +70,37 @@ impl OpticalStyle {
             Self::PrismBars => Self::AuroraWave,
             Self::AuroraWave => Self::OpticalFilaments,
             Self::OpticalFilaments => Self::StardustMatrix,
-            Self::StardustMatrix => Self::PrismBars,
+            Self::StardustMatrix => Self::LiquidGlassWave,
+            Self::LiquidGlassWave => Self::PulseLine,
+            Self::PulseLine => Self::PrismBars,
         }
     }
 
+    #[allow(dead_code)]
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
+        self.label_i18n(ResolvedLang::Zh)
+    }
+
+    pub fn label_i18n(self, lang: ResolvedLang) -> &'static str {
         match self {
-            Self::PrismBars => "棱镜光柱",
-            Self::AuroraWave => "极光双生波",
-            Self::OpticalFilaments => "光子丝弦",
-            Self::StardustMatrix => "星尘光阵",
+            Self::PrismBars => tr(lang, "棱镜光柱", "Prism"),
+            Self::AuroraWave => tr(lang, "极光双波", "Aurora"),
+            Self::OpticalFilaments => tr(lang, "光子丝弦", "Filaments"),
+            Self::StardustMatrix => tr(lang, "星尘光阵", "Stardust"),
+            Self::LiquidGlassWave => tr(lang, "液态玻璃", "Liquid"),
+            Self::PulseLine => tr(lang, "星轨脉冲", "Pulse"),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ColorTheme {
+    #[default]
     AutoAlbum,
     StarlightGold,
     AuroraPrism,
     AmberGlass,
-}
-
-impl Default for ColorTheme {
-    fn default() -> Self {
-        Self::AutoAlbum
-    }
 }
 
 impl ColorTheme {
@@ -111,12 +114,18 @@ impl ColorTheme {
         }
     }
 
+    #[allow(dead_code)]
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
+        self.label_i18n(ResolvedLang::Zh)
+    }
+
+    pub fn label_i18n(self, lang: ResolvedLang) -> &'static str {
         match self {
-            Self::AutoAlbum => "封面动态取色",
-            Self::StarlightGold => "星夜流金",
-            Self::AuroraPrism => "极光棱镜",
-            Self::AmberGlass => "琥珀暖光",
+            Self::AutoAlbum => tr(lang, "封面动态取色", "Auto Album"),
+            Self::StarlightGold => tr(lang, "星夜流金", "Starlight Gold"),
+            Self::AuroraPrism => tr(lang, "极光棱镜", "Aurora Prism"),
+            Self::AmberGlass => tr(lang, "琥珀暖光", "Amber Glass"),
         }
     }
 
@@ -140,17 +149,12 @@ impl ColorTheme {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LyricsMode {
     Off,
+    #[default]
     InlineSubtitle,
     FloatingAbove,
-}
-
-impl Default for LyricsMode {
-    fn default() -> Self {
-        Self::InlineSubtitle
-    }
 }
 
 impl LyricsMode {
@@ -163,11 +167,44 @@ impl LyricsMode {
         }
     }
 
+    #[allow(dead_code)]
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
+        self.label_i18n(ResolvedLang::Zh)
+    }
+
+    pub fn label_i18n(self, lang: ResolvedLang) -> &'static str {
         match self {
-            Self::Off => "不显示歌词",
-            Self::InlineSubtitle => "任务栏内歌词",
-            Self::FloatingAbove => "上方悬浮歌词",
+            Self::Off => tr(lang, "不显示歌词", "Lyrics Off"),
+            Self::InlineSubtitle => tr(lang, "任务栏内歌词", "Inline Lyrics"),
+            Self::FloatingAbove => tr(lang, "上方悬浮歌词", "Floating Lyrics"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DockAlignment {
+    #[default]
+    Auto,
+    LeftBlank,
+    RightBlank,
+}
+
+impl DockAlignment {
+    #[allow(dead_code)]
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::LeftBlank,
+            Self::LeftBlank => Self::RightBlank,
+            Self::RightBlank => Self::Auto,
+        }
+    }
+
+    pub fn label_i18n(self, lang: ResolvedLang) -> &'static str {
+        match self {
+            Self::Auto => tr(lang, "自动停靠", "Dock Auto"),
+            Self::LeftBlank => tr(lang, "左侧空白", "Dock Left"),
+            Self::RightBlank => tr(lang, "右侧空白", "Dock Right"),
         }
     }
 }
@@ -184,6 +221,11 @@ pub struct AppConfig {
     pub custom_bg_enabled: bool,
     pub custom_bg_path: String,
     pub custom_bg_opacity: f32,
+    pub spectrum_sensitivity: f32,
+    pub spectrum_mirror: bool,
+    pub dock_alignment: DockAlignment,
+    pub target_monitor: usize,
+    pub ui_language: UiLanguage,
     pub inline_drawer_open: bool,
     pub horizontal_offset: i32,
     pub auto_start: bool,
@@ -201,6 +243,11 @@ impl Default for AppConfig {
             custom_bg_enabled: true,
             custom_bg_path: String::new(),
             custom_bg_opacity: 0.75,
+            spectrum_sensitivity: 1.0,
+            spectrum_mirror: true,
+            dock_alignment: DockAlignment::Auto,
+            target_monitor: 0,
+            ui_language: UiLanguage::Auto,
             inline_drawer_open: false,
             horizontal_offset: 0,
             auto_start: false,
@@ -227,6 +274,7 @@ impl AppConfig {
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
                 cfg.custom_bg_opacity = cfg.custom_bg_opacity.clamp(0.20, 0.95);
+                cfg.spectrum_sensitivity = cfg.spectrum_sensitivity.clamp(0.50, 1.80);
                 cfg.auto_start = is_autostart_enabled();
                 return cfg;
             }
