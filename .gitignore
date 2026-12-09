@@ -1,0 +1,14 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Logs and local scratch files
+*.log

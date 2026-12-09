@@ -1,0 +1,50 @@
+name: Bug Report / 问题反馈
+description: 报告 LumenBar 的崩溃、显示错位、歌词匹配或设备兼容性问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: 感谢反馈！请尽可能填写以下系统与复现信息，以便更快定位问题。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简述发生了什么异常，以及你期望的正常表现。
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 如何一步步触发该问题？
+      placeholder: |
+        1. 启动 LumenBar，切换到「光学主角」模式
+        2. 插拔蓝牙耳机 / 切换歌曲
+        3. 观察到……
+    validations:
+      required: true
+
+  - type: input
+    id: os_version
+    attributes:
+      label: Windows 版本与任务栏设置
+      description: 例如 Windows 11 25H2 (Build 26200)、任务栏居中 / 居左、DPI 缩放（如 100% / 150%）。
+      placeholder: Windows 11 24H2 / 居中任务栏 / 125%
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: LumenBar 版本与播放器
+      description: 使用的版本号（如 v0.1.0）及正在使用的音频播放器（如 网易云音乐 PC 版）。
+      placeholder: v0.1.0 / 网易云音乐
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: 截图或补充说明
+      description: 如有任务栏异常截图可直接拖入此处。
