@@ -88,10 +88,12 @@ impl OpticalPalette {
 pub struct SmtcSnapshot {
     pub active: bool,
     pub is_playing: bool,
+    pub playback_rate: f64,
     pub title: String,
     pub artist: String,
     #[allow(dead_code)]
     pub album: String,
+    pub source_id: String,
     pub source_app: String,
     pub duration_secs: f64,
     pub position_secs: f64,
@@ -107,9 +109,11 @@ impl Default for SmtcSnapshot {
         Self {
             active: false,
             is_playing: false,
+            playback_rate: 1.0,
             title: String::new(),
             artist: String::new(),
             album: String::new(),
+            source_id: String::new(),
             source_app: String::new(),
             duration_secs: 0.0,
             position_secs: 0.0,
@@ -134,6 +138,7 @@ pub struct UnifiedMediaState {
     pub title: String,
     pub artist: String,
     pub subtitle: String,
+    pub source_id: String,
     pub source_label: String,
     pub is_playing: bool,
     pub can_control: bool,
@@ -174,8 +179,9 @@ pub fn fuse_media_state(
             source.clone()
         };
 
+        let rate = smtc.playback_rate.clamp(0.25, 4.0);
         let extra = if smtc.is_playing {
-            smtc.updated_at.elapsed().as_secs_f64()
+            smtc.updated_at.elapsed().as_secs_f64() * rate
         } else {
             0.0
         };
@@ -219,6 +225,7 @@ pub fn fuse_media_state(
             title: smtc.title.trim().to_string(),
             artist: smtc.artist.trim().to_string(),
             subtitle,
+            source_id: smtc.source_id.clone(),
             source_label: source,
             is_playing: smtc.is_playing,
             can_control: true,
@@ -254,6 +261,7 @@ pub fn fuse_media_state(
             title,
             artist: String::new(),
             subtitle,
+            source_id: String::new(),
             source_label: top.app_name.clone(),
             is_playing: !is_silent,
             can_control: false,
@@ -276,6 +284,7 @@ pub fn fuse_media_state(
         } else {
             "系统音频混音".to_string()
         },
+        source_id: String::new(),
         source_label: "系统音频".to_string(),
         is_playing: !is_silent,
         can_control: false,

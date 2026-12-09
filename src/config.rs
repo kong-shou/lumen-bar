@@ -181,6 +181,9 @@ pub struct AppConfig {
     pub lyrics_mode: LyricsMode,
     pub show_lyric_translation: bool,
     pub lyrics_offset_ms: i32,
+    pub custom_bg_enabled: bool,
+    pub custom_bg_path: String,
+    pub custom_bg_opacity: f32,
     pub inline_drawer_open: bool,
     pub horizontal_offset: i32,
     pub auto_start: bool,
@@ -195,6 +198,9 @@ impl Default for AppConfig {
             lyrics_mode: LyricsMode::InlineSubtitle,
             show_lyric_translation: true,
             lyrics_offset_ms: 0,
+            custom_bg_enabled: true,
+            custom_bg_path: String::new(),
+            custom_bg_opacity: 0.75,
             inline_drawer_open: false,
             horizontal_offset: 0,
             auto_start: false,
@@ -220,6 +226,7 @@ impl AppConfig {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+                cfg.custom_bg_opacity = cfg.custom_bg_opacity.clamp(0.20, 0.95);
                 cfg.auto_start = is_autostart_enabled();
                 return cfg;
             }

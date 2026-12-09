@@ -26,12 +26,16 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -54,6 +58,7 @@ const RENDER_TIMER_ID: usize = 1;
 
 struct LyricAnimTracker {
     track_key: String,
+    current_line_index: Option<usize>,
     current_text: String,
     current_trans: Option<String>,
     prev_text: Option<String>,
@@ -65,6 +70,7 @@ impl Default for LyricAnimTracker {
     fn default() -> Self {
         Self {
             track_key: String::new(),
+            current_line_index: None,
             current_text: String::new(),
             current_trans: None,
             prev_text: None,
@@ -628,6 +634,37 @@ fn toggle_optical_menu() {
     }
 }
 
+fn pick_background_image_file(owner: HWND) -> Option<String> {
+    let filter: Vec<u16> =
+        "图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let title: Vec<u16> = "选择 LumenBar 自定义背景图片\0".encode_utf16().collect();
+    let mut file_buf = vec![0u16; 1024];
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+
+    unsafe {
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+            let path = String::from_utf16_lossy(&file_buf[..end]).trim().to_string();
+            if !path.is_empty() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 fn process_menu_events() {
     let events = drain_menu_events();
     if events.is_empty() {
@@ -635,6 +672,7 @@ fn process_menu_events() {
     }
     let mut need_redraw = false;
     let mut destroy_hwnd: Option<HWND> = None;
+    let mut pick_bg_hwnd: Option<HWND> = None;
 
     APP_STATE.with(|cell| {
         if let Some(ref mut s) = *cell.borrow_mut() {
@@ -713,6 +751,44 @@ fn process_menu_events() {
                                         Instant::now() + Duration::from_millis(1200),
                                     ));
                                 }
+                                MenuHit::BgOff => {
+                                    s.cfg.custom_bg_enabled = false;
+                                    s.toast_text = Some((
+                                        "已关闭自定义背景".to_string(),
+                                        Instant::now() + Duration::from_millis(1300),
+                                    ));
+                                }
+                                MenuHit::BgSample => {
+                                    s.cfg.custom_bg_enabled = true;
+                                    s.cfg.custom_bg_path.clear();
+                                    s.toast_text = Some((
+                                        "已切换内置示例背景".to_string(),
+                                        Instant::now() + Duration::from_millis(1300),
+                                    ));
+                                }
+                                MenuHit::BgPickFile => {
+                                    s.menu_open = false;
+                                    s.menu_hovered = None;
+                                    pick_bg_hwnd = Some(s.hwnd);
+                                }
+                                MenuHit::BgOpacityDelta(delta) => {
+                                    let pct = ((s.cfg.custom_bg_opacity * 100.0).round() as i32 + delta)
+                                        .clamp(20, 95);
+                                    s.cfg.custom_bg_opacity = pct as f32 / 100.0;
+                                    s.cfg.custom_bg_enabled = true;
+                                    s.toast_text = Some((
+                                        format!("背景浓度 {pct}%"),
+                                        Instant::now() + Duration::from_millis(1200),
+                                    ));
+                                }
+                                MenuHit::BgOpacityReset => {
+                                    s.cfg.custom_bg_opacity = 0.75;
+                                    s.cfg.custom_bg_enabled = true;
+                                    s.toast_text = Some((
+                                        "背景浓度已恢复 75%".to_string(),
+                                        Instant::now() + Duration::from_millis(1200),
+                                    ));
+                                }
                                 MenuHit::ToggleDrawer => {
                                     begin_layout_morph(s);
                                     s.cfg.inline_drawer_open = !s.cfg.inline_drawer_open;
@@ -748,6 +824,25 @@ fn process_menu_events() {
         }
         return;
     }
+    if let Some(hwnd) = pick_bg_hwnd {
+        unsafe {
+            on_render_tick();
+        }
+        if let Some(chosen) = pick_background_image_file(hwnd) {
+            APP_STATE.with(|cell| {
+                if let Some(ref mut s) = *cell.borrow_mut() {
+                    s.cfg.custom_bg_path = chosen;
+                    s.cfg.custom_bg_enabled = true;
+                    s.cfg.save();
+                    s.toast_text = Some((
+                        "已应用自定义背景".to_string(),
+                        Instant::now() + Duration::from_millis(1400),
+                    ));
+                }
+            });
+            need_redraw = true;
+        }
+    }
     if need_redraw {
         unsafe {
             on_render_tick();
@@ -776,7 +871,7 @@ unsafe fn on_render_tick() {
         let mut spec = s.spectrum.lock().clone();
         let mut sess = s.sessions.lock().clone();
         let smtc = s.smtc.lock().clone();
-        let media = fuse_media_state(&smtc, &sess, spec.is_silent, geo.is_light_theme);
+        let mut media = fuse_media_state(&smtc, &sess, spec.is_silent, geo.is_light_theme);
 
         // Lock drawer pill order while the user's cursor is inside the drawer so clicks/peaks never swap pills under the pointer
         let hovering_drawer = s.is_hovered
@@ -839,13 +934,17 @@ unsafe fn on_render_tick() {
             (s.cfg.layout_mode, s.cfg.optical_style, s.cfg.inline_drawer_open)
         };
 
-        if media.can_control && media.title != "LumenBar" {
-            let lyr_key = format!("{}||{}", media.title, media.artist);
+        let should_fetch_lyrics = (media.can_control && media.title != "LumenBar")
+            || (media.has_audio && media.title != "LumenBar" && media.title.contains(" - "));
+        if should_fetch_lyrics {
+            let lyr_key = format!("{}||{}||{}", media.source_id, media.title, media.artist);
             if lyr_key != s.last_lyric_track_key {
                 s.last_lyric_track_key = lyr_key.clone();
                 s.track_started_at = Instant::now();
                 let _ = s.lyrics_tx.send(LyricQuery {
                     track_key: lyr_key,
+                    source_id: media.source_id.clone(),
+                    source_app: media.source_label.clone(),
                     title: media.title.clone(),
                     artist: media.artist.clone(),
                     duration_secs: media.duration_secs,
@@ -853,6 +952,31 @@ unsafe fn on_render_tick() {
             }
         } else if !s.last_lyric_track_key.is_empty() {
             s.last_lyric_track_key.clear();
+        }
+
+        // Enrich missing artist / duration (e.g. Kugou SMTC) from resolved lyrics metadata
+        if !s.last_lyric_track_key.is_empty() {
+            let guard = s.lyrics.lock();
+            if guard.track_key == s.last_lyric_track_key {
+                if media.artist.is_empty() {
+                    if let Some(ref ar) = guard.resolved_artist {
+                        media.artist = ar.clone();
+                        media.subtitle = format!("{ar} · {}", media.source_label);
+                    }
+                }
+                if media.duration_secs <= 1.0 {
+                    if let Some(dur) = guard.resolved_duration_secs {
+                        if dur > 1.0 {
+                            media.duration_secs = dur;
+                            media.position_secs = media.position_secs.clamp(0.0, dur);
+                            media.progress = Some((media.position_secs / dur) as f32);
+                        }
+                    }
+                }
+            }
+        }
+        if s.smoke_test {
+            media.progress = Some((0.25 + s.frames_rendered as f32 * 0.04).fract());
         }
 
         // Trigger Mode B 4.5s inline reveal capsule whenever the track changes
@@ -986,12 +1110,16 @@ unsafe fn on_render_tick() {
             if let Some(lyr) = active_opt {
                 if s.lyric_anim.track_key != s.last_lyric_track_key {
                     s.lyric_anim.track_key = s.last_lyric_track_key.clone();
+                    s.lyric_anim.current_line_index = Some(lyr.line_index);
                     s.lyric_anim.prev_text = None;
                     s.lyric_anim.prev_trans = None;
                     s.lyric_anim.current_text = lyr.text.clone();
                     s.lyric_anim.current_trans = lyr.translation.clone();
                     s.lyric_anim.changed_at = Instant::now();
-                } else if s.lyric_anim.current_text != lyr.text {
+                } else if s.lyric_anim.current_line_index != Some(lyr.line_index)
+                    || s.lyric_anim.current_text != lyr.text
+                {
+                    s.lyric_anim.current_line_index = Some(lyr.line_index);
                     s.lyric_anim.prev_text = Some(std::mem::take(&mut s.lyric_anim.current_text));
                     s.lyric_anim.prev_trans = s.lyric_anim.current_trans.take();
                     s.lyric_anim.current_text = lyr.text.clone();
@@ -1044,6 +1172,9 @@ unsafe fn on_render_tick() {
                 time_secs: s.started_at.elapsed().as_secs_f32(),
                 hovered: s.hovered_target,
                 is_strip_hovered: s.is_hovered,
+                custom_bg_enabled: s.cfg.custom_bg_enabled,
+                custom_bg_path: &s.cfg.custom_bg_path,
+                custom_bg_opacity: s.cfg.custom_bg_opacity,
                 status_toast: toast_ref,
                 toast_alpha,
                 main_win_rect: rect_tuple,

@@ -4,7 +4,17 @@ use parking_lot::Mutex;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const VALID_FILETIME_MIN: i64 = 116_444_736_000_000_000;
+
+fn now_utc_filetime_ticks() -> i64 {
+    let unix_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    (unix_ns / 100) as i64 + VALID_FILETIME_MIN
+}
 use windows::core::Interface;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
@@ -92,13 +102,20 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                             .unwrap_or_default();
                         let source_app = friendly_aumid(&source_id);
 
-                        let is_playing = session
-                            .GetPlaybackInfo()
-                            .and_then(|pi| pi.PlaybackStatus())
+                        let playback_info = session.GetPlaybackInfo().ok();
+                        let is_playing = playback_info
+                            .as_ref()
+                            .and_then(|pi| pi.PlaybackStatus().ok())
                             .map(|st| {
                                 st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
                             })
                             .unwrap_or(false);
+                        let playback_rate = playback_info
+                            .as_ref()
+                            .and_then(|pi| pi.PlaybackRate().ok())
+                            .and_then(|r| r.Value().ok())
+                            .unwrap_or(1.0)
+                            .clamp(0.25, 4.0);
 
                         if let Ok(op) = session.TryGetMediaPropertiesAsync() {
                             if let Ok(props) = op.get() {
@@ -153,16 +170,35 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                                     let now = Instant::now();
                                     let tl_changed = raw_pos_ticks != last_raw_pos_ticks
                                         || raw_upd_ticks != last_raw_updated_ticks;
-                                    if track_changed || tl_changed {
-                                        anchor_pos_secs = raw_pos_secs;
+                                    let has_valid_tl = raw_upd_ticks > VALID_FILETIME_MIN || raw_pos_ticks > 0;
+                                    if track_changed || (tl_changed && has_valid_tl) {
+                                        let age_secs = if is_playing
+                                            && duration_secs > 1.0
+                                            && raw_upd_ticks > VALID_FILETIME_MIN
+                                        {
+                                            let now_ft = now_utc_filetime_ticks();
+                                            (((now_ft - raw_upd_ticks) as f64) / 10_000_000.0)
+                                                .clamp(0.0, 600.0)
+                                                * playback_rate
+                                        } else {
+                                            0.0
+                                        };
+                                        let effective_pos = if duration_secs > 1.0 {
+                                            (raw_pos_secs + age_secs).clamp(0.0, duration_secs)
+                                        } else {
+                                            (raw_pos_secs + age_secs).max(0.0)
+                                        };
+                                        anchor_pos_secs = effective_pos;
                                         anchor_instant = now;
                                         last_raw_pos_ticks = raw_pos_ticks;
                                         last_raw_updated_ticks = raw_upd_ticks;
                                     } else if is_playing != was_playing {
                                         if was_playing && !is_playing {
                                             // Freeze interpolated position when pausing
-                                            anchor_pos_secs +=
-                                                now.saturating_duration_since(anchor_instant).as_secs_f64();
+                                            anchor_pos_secs += now
+                                                .saturating_duration_since(anchor_instant)
+                                                .as_secs_f64()
+                                                * playback_rate;
                                         }
                                         anchor_instant = now;
                                     }
@@ -190,9 +226,11 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                                     next_snap = SmtcSnapshot {
                                         active: true,
                                         is_playing,
+                                        playback_rate,
                                         title,
                                         artist,
                                         album,
+                                        source_id: source_id.clone(),
                                         source_app,
                                         duration_secs,
                                         position_secs: anchor_pos_secs,
@@ -216,7 +254,7 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                 }
 
                 *shared_bg.lock() = next_snap;
-                thread::sleep(Duration::from_millis(320));
+                thread::sleep(Duration::from_millis(150));
             }
         })
         .ok();
@@ -249,8 +287,18 @@ pub fn friendly_aumid(aumid: &str) -> String {
     let lower = aumid.to_ascii_lowercase();
     if lower.contains("cloudmusic") {
         "网易云音乐".to_string()
+    } else if lower.contains("kugou") || lower.contains("kgmusic") {
+        "酷狗音乐".to_string()
     } else if lower.contains("qqmusic") {
         "QQ音乐".to_string()
+    } else if lower.contains("kwmusic") || lower.contains("kuwo") {
+        "酷我音乐".to_string()
+    } else if lower.contains("yesplaymusic") {
+        "YesPlayMusic".to_string()
+    } else if lower.contains("lx-music") {
+        "LX Music".to_string()
+    } else if lower.contains("echo") {
+        "Echo".to_string()
     } else if lower.contains("spotify") {
         "Spotify".to_string()
     } else if lower.contains("applemusic") || lower.contains("appleinc.applemusic") {

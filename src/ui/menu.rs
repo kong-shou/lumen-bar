@@ -23,6 +23,11 @@ pub enum MenuHit {
     ToggleTranslation,
     LyricOffsetDelta(i32),
     LyricOffsetReset,
+    BgOff,
+    BgSample,
+    BgPickFile,
+    BgOpacityDelta(i32),
+    BgOpacityReset,
     ToggleDrawer,
     ResetOffset,
     ToggleAutoStart,
@@ -51,6 +56,7 @@ pub struct MenuLayout {
     pub sections: Vec<MenuSectionLabel>,
     pub chips: Vec<MenuChip>,
     pub offset_label_rect: RectF,
+    pub bg_opacity_label_rect: RectF,
     pub dividers: Vec<f32>,
 }
 
@@ -146,7 +152,7 @@ pub fn compute_menu_layout(dpi_scale: f32) -> MenuLayout {
     y += row_h * 2.0 + gap + 9.0 * s;
 
     // 4. Lyrics Mode (3 columns + translation toggle + timing offset row)
-    push_section(&mut y, &mut sections, "歌词显示 (网易云)");
+    push_section(&mut y, &mut sections, "歌词显示 (多源适配)");
     for (i, (label, lmode)) in [
         ("不显示", LyricsMode::Off),
         ("任务栏内", LyricsMode::InlineSubtitle),
@@ -182,6 +188,44 @@ pub fn compute_menu_layout(dpi_scale: f32) -> MenuLayout {
         ("-0.5s", MenuHit::LyricOffsetDelta(-500)),
         ("0.0s", MenuHit::LyricOffsetReset),
         ("+0.5s", MenuHit::LyricOffsetDelta(500)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x0 = bx0 + i as f32 * (small_btn_w + small_gap);
+        chips.push(MenuChip {
+            rect: RectF::new(x0, y, x0 + small_btn_w, y + 22.0 * s),
+            label,
+            hit,
+        });
+    }
+    y += 22.0 * s + 9.0 * s;
+
+    // 5. Custom Background (3 columns + opacity row)
+    push_section(&mut y, &mut sections, "自定义背景");
+    for (i, (label, hit)) in [
+        ("关闭", MenuHit::BgOff),
+        ("示例图", MenuHit::BgSample),
+        ("选图片...", MenuHit::BgPickFile),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x0 = inner_x0 + i as f32 * (col3_w + gap);
+        chips.push(MenuChip {
+            rect: RectF::new(x0, y, x0 + col3_w, y + row_h),
+            label,
+            hit,
+        });
+    }
+    y += row_h + 5.0 * s;
+
+    let bg_opacity_label_rect =
+        RectF::new(inner_x0, y, inner_x1 - btns_total_w - 6.0 * s, y + 22.0 * s);
+    for (i, (label, hit)) in [
+        ("-10%", MenuHit::BgOpacityDelta(-10)),
+        ("默认", MenuHit::BgOpacityReset),
+        ("+10%", MenuHit::BgOpacityDelta(10)),
     ]
     .into_iter()
     .enumerate()
@@ -236,6 +280,7 @@ pub fn compute_menu_layout(dpi_scale: f32) -> MenuLayout {
         sections,
         chips,
         offset_label_rect,
+        bg_opacity_label_rect,
         dividers,
     }
 }
@@ -358,8 +403,8 @@ mod tests {
     #[test]
     fn menu_layout_has_valid_non_overlapping_hitboxes() {
         let layout = compute_menu_layout(1.0);
-        assert!(layout.width > 240.0 && layout.height > 360.0);
-        assert_eq!(layout.chips.len(), 22);
+        assert!(layout.width > 240.0 && layout.height > 420.0);
+        assert_eq!(layout.chips.len(), 28);
 
         for (i, a) in layout.chips.iter().enumerate() {
             assert!(

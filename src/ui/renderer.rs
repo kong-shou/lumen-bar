@@ -15,17 +15,19 @@ use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1RenderTarget,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    ID2D1Geometry, ID2D1LinearGradientBrush, ID2D1PathGeometry, ID2D1RadialGradientBrush,
+    ID2D1RenderTarget, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
@@ -54,8 +56,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, STREAM_SEEK_SET};
@@ -83,6 +86,9 @@ pub struct RenderState<'a> {
     pub time_secs: f32,
     pub hovered: HitTarget,
     pub is_strip_hovered: bool,
+    pub custom_bg_enabled: bool,
+    pub custom_bg_path: &'a str,
+    pub custom_bg_opacity: f32,
     pub status_toast: Option<&'a str>,
     pub toast_alpha: f32,
     pub main_win_rect: (i32, i32, i32, i32),
@@ -142,6 +148,9 @@ pub struct OpticalRenderer {
     cached_art_ptr: usize,
     cached_art_bmp: Option<ID2D1Bitmap1>,
     app_icon_bmp: Option<ID2D1Bitmap1>,
+    default_bg_bmp: Option<ID2D1Bitmap1>,
+    cached_custom_bg_path: String,
+    cached_custom_bg_bmp: Option<ID2D1Bitmap1>,
     toast: Option<ToastOverlay>,
     lyrics_overlay: Option<ToastOverlay>,
     context_menu: Option<ToastOverlay>,
@@ -325,11 +334,15 @@ impl OpticalRenderer {
                 cached_art_ptr: 0,
                 cached_art_bmp: None,
                 app_icon_bmp: None,
+                default_bg_bmp: None,
+                cached_custom_bg_path: String::new(),
+                cached_custom_bg_bmp: None,
                 toast,
                 lyrics_overlay,
                 context_menu,
             };
-            renderer.app_icon_bmp = decode_embedded_app_icon(&renderer);
+            renderer.app_icon_bmp = decode_image_bytes_to_bitmap(&renderer, APP_ICON_PNG, 256);
+            renderer.default_bg_bmp = decode_image_bytes_to_bitmap(&renderer, DEFAULT_BG_JPG, 1920);
             renderer.bind_swapchain_bitmap()?;
             Ok(renderer)
         }
@@ -438,6 +451,18 @@ impl OpticalRenderer {
                 self.resize(target_w, target_h)?;
             }
 
+            if state.custom_bg_enabled && !state.custom_bg_path.is_empty() {
+                if state.custom_bg_path != self.cached_custom_bg_path {
+                    self.cached_custom_bg_path = state.custom_bg_path.to_string();
+                    self.cached_custom_bg_bmp = std::fs::read(state.custom_bg_path)
+                        .ok()
+                        .and_then(|bytes| decode_image_bytes_to_bitmap(self, &bytes, 1920));
+                }
+            } else if !self.cached_custom_bg_path.is_empty() {
+                self.cached_custom_bg_path.clear();
+                self.cached_custom_bg_bmp = None;
+            }
+
             let palette = OpticalPalette::preset(
                 state.theme,
                 state.media.album_palette,
@@ -488,7 +513,7 @@ impl OpticalRenderer {
                 self.draw_artwork(art_rect, state, &palette, alpha, s);
             }
 
-            // 5. Text & Progress Filament
+            // 5. Text (playback progress is displayed along the optical border)
             if let Some(txt_rect) = state.layout.text_rect {
                 let alpha = content_alpha
                     * if state.mode == LayoutMode::OpticalFocus {
@@ -497,12 +522,6 @@ impl OpticalRenderer {
                         1.0
                     };
                 self.draw_media_text(txt_rect, state, &palette, alpha, s);
-            }
-
-            if let Some(prog_rect) = state.layout.progress_rect {
-                if let Some(prog) = state.media.progress {
-                    self.draw_progress_filament(prog_rect, prog, &palette, state.is_light_theme, s);
-                }
             }
 
             // 6. Inline Media Transport Controls
@@ -690,10 +709,28 @@ impl OpticalRenderer {
             self.d2d_ctx.FillRoundedRectangle(&rr, &brush);
         }
 
+        if state.custom_bg_enabled {
+            let bg_bmp = if !state.custom_bg_path.is_empty() {
+                self.cached_custom_bg_bmp.as_ref().or(self.default_bg_bmp.as_ref())
+            } else {
+                self.default_bg_bmp.as_ref()
+            };
+            if let Some(bmp) = bg_bmp {
+                self.draw_custom_bg_layer(r, &rr, bmp, state.custom_bg_opacity, state.is_light_theme);
+            }
+        }
+
         // Beat-reactive gradient rim around the whole strip
-        let rim_base = if active_chrome { 0.36 } else { 0.18 };
-        let rim_alpha = (rim_base + beat * 0.50).clamp(0.0, 0.92);
-        let rim_width = (1.0 + beat * 0.85) * s;
+        let has_progress = state.media.progress.is_some();
+        let rim_base = if active_chrome {
+            0.34
+        } else if has_progress {
+            0.14
+        } else {
+            0.18
+        };
+        let rim_alpha = (rim_base + beat * 0.42).clamp(0.0, 0.88);
+        let rim_width = (0.95 + beat * 0.70) * s;
         if let Ok(rim_grad) = self.create_linear_brush(
             D2D_POINT_2F { x: r.left, y: r.top },
             D2D_POINT_2F { x: r.right, y: r.top },
@@ -701,6 +738,11 @@ impl OpticalRenderer {
             col_a(lerp_rgb(palette.highlight, palette.secondary, 0.45), rim_alpha),
         ) {
             self.d2d_ctx.DrawRoundedRectangle(&rr, &rim_grad, rim_width, None);
+        }
+
+        // Optical playback progress beam hugging the rounded border
+        if let Some(prog) = state.media.progress {
+            self.draw_border_progress(r, radius, prog, palette, beat, s);
         }
 
         // Crisp inner highlight rim on stronger beats for optical prism depth
@@ -720,6 +762,144 @@ impl OpticalRenderer {
                 .CreateSolidColorBrush(&col_a(palette.highlight, (beat - 0.30) * 0.32), None)
             {
                 self.d2d_ctx.DrawRoundedRectangle(&inner_rr, &inner_b, 0.75 * s, None);
+            }
+        }
+    }
+
+    unsafe fn draw_custom_bg_layer(
+        &self,
+        rect: RectF,
+        rr: &D2D1_ROUNDED_RECT,
+        bmp: &ID2D1Bitmap1,
+        opacity: f32,
+        is_light_theme: bool,
+    ) {
+        let Ok(rounded_geom) = self.d2d_factory.CreateRoundedRectangleGeometry(rr) else {
+            return;
+        };
+        let Ok(mask_geom) = rounded_geom.cast::<ID2D1Geometry>() else {
+            return;
+        };
+        let mut mask = std::mem::ManuallyDrop::new(Some(mask_geom));
+        let params = D2D1_LAYER_PARAMETERS {
+            contentBounds: to_d2d_rect(rect),
+            geometricMask: std::mem::ManuallyDrop::new(mask.take()),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        self.d2d_rt.PushLayer(&params, None);
+
+        let sz = bmp.GetSize();
+        let src_rect = compute_cover_src_rect(sz.width, sz.height, rect.width(), rect.height());
+        let dst_rect = to_d2d_rect(rect);
+        self.d2d_ctx.DrawBitmap(
+            bmp,
+            Some(&dst_rect),
+            opacity.clamp(0.20, 0.95),
+            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            Some(&src_rect),
+            None,
+        );
+
+        // Adaptive readability scrim (keeps text & spectrum legible over bright art)
+        let (left_scrim, right_scrim) = if is_light_theme {
+            (
+                D2D1_COLOR_F { r: 0.96, g: 0.97, b: 0.99, a: 0.60 },
+                D2D1_COLOR_F { r: 0.96, g: 0.97, b: 0.99, a: 0.34 },
+            )
+        } else {
+            (
+                D2D1_COLOR_F { r: 0.05, g: 0.06, b: 0.10, a: 0.64 },
+                D2D1_COLOR_F { r: 0.05, g: 0.06, b: 0.10, a: 0.36 },
+            )
+        };
+        if let Ok(scrim) = self.create_linear_brush(
+            D2D_POINT_2F { x: rect.left, y: rect.top },
+            D2D_POINT_2F { x: rect.right, y: rect.top },
+            left_scrim,
+            right_scrim,
+        ) {
+            self.d2d_ctx.FillRectangle(&dst_rect, &scrim);
+        }
+
+        self.d2d_rt.PopLayer();
+        let _ = std::mem::ManuallyDrop::into_inner(params.geometricMask);
+        let _ = std::mem::ManuallyDrop::into_inner(params.opacityBrush);
+    }
+
+    unsafe fn draw_border_progress(
+        &self,
+        rect: RectF,
+        radius: f32,
+        progress: f32,
+        palette: &OpticalPalette,
+        beat: f32,
+        s: f32,
+    ) {
+        let p = progress.clamp(0.0, 1.0);
+        if p <= 0.002 {
+            return;
+        }
+        let Ok((geom, end_pt)) = build_border_progress_geometry(&self.d2d_factory, rect, radius, p) else {
+            return;
+        };
+
+        // Pass 1: Soft outer optical bloom following progress arc
+        let bloom_w = (3.4 + beat * 1.8) * s;
+        if let Ok(bloom_grad) = self.create_linear_brush(
+            D2D_POINT_2F { x: rect.left, y: rect.top },
+            D2D_POINT_2F { x: rect.right, y: rect.bottom },
+            col_a(palette.primary, 0.28 + beat * 0.22),
+            col_a(palette.highlight, 0.36 + beat * 0.26),
+        ) {
+            self.d2d_ctx
+                .DrawGeometry(&geom, &bloom_grad, bloom_w, Some(&self.round_stroke));
+        }
+
+        // Pass 2: Crisp luminous progress filament on the border
+        let core_w = (1.65 + beat * 0.70) * s;
+        if let Ok(core_grad) = self.create_linear_brush(
+            D2D_POINT_2F { x: rect.left, y: rect.top },
+            end_pt,
+            col_a(palette.primary, 0.94),
+            col_a(palette.highlight, 0.98),
+        ) {
+            self.d2d_ctx
+                .DrawGeometry(&geom, &core_grad, core_w, Some(&self.round_stroke));
+        }
+
+        // Pass 3: Luminous leading spark node at progress head
+        if p < 0.996 {
+            let glow_r = (3.2 + beat * 1.6) * s;
+            let dot_r = (1.65 + beat * 0.45) * s;
+            if let Ok(glow_b) = self
+                .d2d_rt
+                .CreateSolidColorBrush(&col_a(palette.highlight, 0.42 + beat * 0.25), None)
+            {
+                self.d2d_ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: end_pt,
+                        radiusX: glow_r,
+                        radiusY: glow_r,
+                    },
+                    &glow_b,
+                );
+            }
+            if let Ok(dot_b) = self
+                .d2d_rt
+                .CreateSolidColorBrush(&col_a(RgbColor::new(1.0, 1.0, 1.0), 0.96), None)
+            {
+                self.d2d_ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: end_pt,
+                        radiusX: dot_r,
+                        radiusY: dot_r,
+                    },
+                    &dot_b,
+                );
             }
         }
     }
@@ -852,7 +1032,7 @@ impl OpticalRenderer {
                             None,
                             None,
                         );
-                        self.d2d_ctx.PopLayer();
+                        self.d2d_rt.PopLayer();
                         std::mem::ManuallyDrop::drop(&mut params.geometricMask);
                     }
                 }
@@ -1117,46 +1297,6 @@ impl OpticalRenderer {
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
         );
         self.d2d_ctx.PopAxisAlignedClip();
-    }
-
-    unsafe fn draw_progress_filament(
-        &self,
-        rect: RectF,
-        progress: f32,
-        palette: &OpticalPalette,
-        is_light_theme: bool,
-        s: f32,
-    ) {
-        let p = progress.clamp(0.0, 1.0);
-        let track_col = if is_light_theme {
-            D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.12 }
-        } else {
-            D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }
-        };
-        let rr = D2D1_ROUNDED_RECT {
-            rect: to_d2d_rect(rect),
-            radiusX: 1.0 * s,
-            radiusY: 1.0 * s,
-        };
-        if let Ok(tb) = self.d2d_rt.CreateSolidColorBrush(&track_col, None) {
-            self.d2d_ctx.FillRoundedRectangle(&rr, &tb);
-        }
-
-        let fill_w = (rect.width() * p).max(2.0 * s);
-        let fill_r = RectF::new(rect.left, rect.top, rect.left + fill_w, rect.bottom);
-        if let Ok(grad) = self.create_linear_brush(
-            D2D_POINT_2F { x: fill_r.left, y: fill_r.top },
-            D2D_POINT_2F { x: fill_r.right, y: fill_r.top },
-            col_a(palette.primary, 0.95),
-            col_a(palette.highlight, 0.98),
-        ) {
-            let frr = D2D1_ROUNDED_RECT {
-                rect: to_d2d_rect(fill_r),
-                radiusX: 1.0 * s,
-                radiusY: 1.0 * s,
-            };
-            self.d2d_ctx.FillRoundedRectangle(&frr, &grad);
-        }
     }
 
     unsafe fn draw_optical_spectrum(
@@ -2220,6 +2360,22 @@ impl OpticalRenderer {
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
+                    let pct = (ms.cfg.custom_bg_opacity * 100.0).round() as i32;
+                    let bg_lbl: Vec<u16> = format!("背景浓度 {pct}%").encode_utf16().collect();
+                    let br = D2D_RECT_F {
+                        left: ms.layout.bg_opacity_label_rect.left,
+                        top: ms.layout.bg_opacity_label_rect.top + slide_y,
+                        right: ms.layout.bg_opacity_label_rect.right,
+                        bottom: ms.layout.bg_opacity_label_rect.bottom + slide_y,
+                    };
+                    self.d2d_ctx.DrawText(
+                        &bg_lbl,
+                        &self.menu_row_fmt,
+                        &br,
+                        &sb,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
                 }
 
                 // Crisp solid dividers
@@ -2255,6 +2411,9 @@ impl OpticalRenderer {
                         MenuHit::Theme(th) => ms.cfg.color_theme == th,
                         MenuHit::Lyrics(lm) => ms.cfg.lyrics_mode == lm,
                         MenuHit::ToggleTranslation => ms.cfg.show_lyric_translation,
+                        MenuHit::BgOff => !ms.cfg.custom_bg_enabled,
+                        MenuHit::BgSample => ms.cfg.custom_bg_enabled && ms.cfg.custom_bg_path.is_empty(),
+                        MenuHit::BgPickFile => ms.cfg.custom_bg_enabled && !ms.cfg.custom_bg_path.is_empty(),
                         MenuHit::ToggleDrawer => ms.cfg.inline_drawer_open,
                         MenuHit::ToggleAutoStart => ms.cfg.auto_start,
                         _ => false,
@@ -3335,18 +3494,281 @@ unsafe fn create_floating_overlay(
 }
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/lumen-bar.png");
+const DEFAULT_BG_JPG: &[u8] = include_bytes!("../../assets/default-bg.jpg");
 
-unsafe fn decode_embedded_app_icon(renderer: &OpticalRenderer) -> Option<ID2D1Bitmap1> {
+pub fn compute_cover_src_rect(img_w: f32, img_h: f32, dst_w: f32, dst_h: f32) -> D2D_RECT_F {
+    let iw = img_w.max(1.0);
+    let ih = img_h.max(1.0);
+    let dw = dst_w.max(1.0);
+    let dh = dst_h.max(1.0);
+    let img_aspect = iw / ih;
+    let dst_aspect = dw / dh;
+
+    if dst_aspect >= img_aspect {
+        let crop_h = (iw / dst_aspect).min(ih);
+        let focus_y = if img_aspect < 2.2 { 0.38 } else { 0.50 };
+        let top = ((ih - crop_h) * focus_y).clamp(0.0, (ih - crop_h).max(0.0));
+        D2D_RECT_F {
+            left: 0.0,
+            top,
+            right: iw,
+            bottom: top + crop_h,
+        }
+    } else {
+        let crop_w = (ih * dst_aspect).min(iw);
+        let left = ((iw - crop_w) * 0.5).clamp(0.0, (iw - crop_w).max(0.0));
+        D2D_RECT_F {
+            left,
+            top: 0.0,
+            right: left + crop_w,
+            bottom: ih,
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn compute_border_progress_endpoint(
+    rect: RectF,
+    radius: f32,
+    progress: f32,
+) -> (f32, f32) {
+    let w = rect.width().max(2.0);
+    let h = rect.height().max(2.0);
+    let rad = radius.clamp(1.0, (w * 0.5).min(h * 0.5) - 0.5);
+    let top_len = (w - 2.0 * rad).max(0.0);
+    let side_len = (h - 2.0 * rad).max(0.0);
+    let arc_len = 0.5 * PI * rad;
+    let total = 2.0 * top_len + 2.0 * side_len + 4.0 * arc_len;
+    let mut rem = progress.clamp(0.0, 1.0) * total;
+
+    if rem <= top_len {
+        return (rect.left + rad + rem, rect.top);
+    }
+    rem -= top_len;
+
+    if rem <= arc_len {
+        let ang = -PI * 0.5 + (rem / arc_len) * (PI * 0.5);
+        let cx = rect.right - rad;
+        let cy = rect.top + rad;
+        return (cx + rad * ang.cos(), cy + rad * ang.sin());
+    }
+    rem -= arc_len;
+
+    if rem <= side_len {
+        return (rect.right, rect.top + rad + rem);
+    }
+    rem -= side_len;
+
+    if rem <= arc_len {
+        let ang = (rem / arc_len) * (PI * 0.5);
+        let cx = rect.right - rad;
+        let cy = rect.bottom - rad;
+        return (cx + rad * ang.cos(), cy + rad * ang.sin());
+    }
+    rem -= arc_len;
+
+    if rem <= top_len {
+        return (rect.right - rad - rem, rect.bottom);
+    }
+    rem -= top_len;
+
+    if rem <= arc_len {
+        let ang = PI * 0.5 + (rem / arc_len) * (PI * 0.5);
+        let cx = rect.left + rad;
+        let cy = rect.bottom - rad;
+        return (cx + rad * ang.cos(), cy + rad * ang.sin());
+    }
+    rem -= arc_len;
+
+    if rem <= side_len {
+        return (rect.left, rect.bottom - rad - rem);
+    }
+    rem -= side_len;
+
+    let frac = (rem / arc_len).clamp(0.0, 1.0);
+    let ang = PI + frac * (PI * 0.5);
+    let cx = rect.left + rad;
+    let cy = rect.top + rad;
+    (cx + rad * ang.cos(), cy + rad * ang.sin())
+}
+
+unsafe fn build_border_progress_geometry(
+    factory: &ID2D1Factory1,
+    rect: RectF,
+    radius: f32,
+    progress: f32,
+) -> Result<(ID2D1PathGeometry, D2D_POINT_2F)> {
+    let w = rect.width().max(2.0);
+    let h = rect.height().max(2.0);
+    let rad = radius.clamp(1.0, (w * 0.5).min(h * 0.5) - 0.5);
+    let top_len = (w - 2.0 * rad).max(0.0);
+    let side_len = (h - 2.0 * rad).max(0.0);
+    let arc_len = 0.5 * PI * rad;
+    let total = 2.0 * top_len + 2.0 * side_len + 4.0 * arc_len;
+    let mut rem = progress.clamp(0.0, 1.0) * total;
+
+    let geom = factory.CreatePathGeometry()?;
+    let sink = geom.Open()?;
+    let start = D2D_POINT_2F {
+        x: rect.left + rad,
+        y: rect.top,
+    };
+    sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+    let last_pt;
+
+    let push_arc = |pt: D2D_POINT_2F| {
+        sink.AddArc(&D2D1_ARC_SEGMENT {
+            point: pt,
+            size: D2D_SIZE_F {
+                width: rad,
+                height: rad,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_SMALL,
+        });
+    };
+
+    // 1. Top edge
+    if rem <= top_len {
+        last_pt = D2D_POINT_2F {
+            x: rect.left + rad + rem,
+            y: rect.top,
+        };
+        sink.AddLine(last_pt);
+    } else {
+        rem -= top_len;
+        sink.AddLine(D2D_POINT_2F {
+            x: rect.right - rad,
+            y: rect.top,
+        });
+
+        // 2. Top-right arc
+        if rem <= arc_len {
+            let ang = -PI * 0.5 + (rem / arc_len) * (PI * 0.5);
+            last_pt = D2D_POINT_2F {
+                x: (rect.right - rad) + rad * ang.cos(),
+                y: (rect.top + rad) + rad * ang.sin(),
+            };
+            push_arc(last_pt);
+        } else {
+            rem -= arc_len;
+            push_arc(D2D_POINT_2F {
+                x: rect.right,
+                y: rect.top + rad,
+            });
+
+            // 3. Right edge
+            if rem <= side_len {
+                last_pt = D2D_POINT_2F {
+                    x: rect.right,
+                    y: rect.top + rad + rem,
+                };
+                sink.AddLine(last_pt);
+            } else {
+                rem -= side_len;
+                sink.AddLine(D2D_POINT_2F {
+                    x: rect.right,
+                    y: rect.bottom - rad,
+                });
+
+                // 4. Bottom-right arc
+                if rem <= arc_len {
+                    let ang = (rem / arc_len) * (PI * 0.5);
+                    last_pt = D2D_POINT_2F {
+                        x: (rect.right - rad) + rad * ang.cos(),
+                        y: (rect.bottom - rad) + rad * ang.sin(),
+                    };
+                    push_arc(last_pt);
+                } else {
+                    rem -= arc_len;
+                    push_arc(D2D_POINT_2F {
+                        x: rect.right - rad,
+                        y: rect.bottom,
+                    });
+
+                    // 5. Bottom edge
+                    if rem <= top_len {
+                        last_pt = D2D_POINT_2F {
+                            x: rect.right - rad - rem,
+                            y: rect.bottom,
+                        };
+                        sink.AddLine(last_pt);
+                    } else {
+                        rem -= top_len;
+                        sink.AddLine(D2D_POINT_2F {
+                            x: rect.left + rad,
+                            y: rect.bottom,
+                        });
+
+                        // 6. Bottom-left arc
+                        if rem <= arc_len {
+                            let ang = PI * 0.5 + (rem / arc_len) * (PI * 0.5);
+                            last_pt = D2D_POINT_2F {
+                                x: (rect.left + rad) + rad * ang.cos(),
+                                y: (rect.bottom - rad) + rad * ang.sin(),
+                            };
+                            push_arc(last_pt);
+                        } else {
+                            rem -= arc_len;
+                            push_arc(D2D_POINT_2F {
+                                x: rect.left,
+                                y: rect.bottom - rad,
+                            });
+
+                            // 7. Left edge
+                            if rem <= side_len {
+                                last_pt = D2D_POINT_2F {
+                                    x: rect.left,
+                                    y: rect.bottom - rad - rem,
+                                };
+                                sink.AddLine(last_pt);
+                            } else {
+                                rem -= side_len;
+                                sink.AddLine(D2D_POINT_2F {
+                                    x: rect.left,
+                                    y: rect.top + rad,
+                                });
+
+                                // 8. Top-left arc
+                                let frac = (rem / arc_len).clamp(0.0, 1.0);
+                                let ang = PI + frac * (PI * 0.5);
+                                last_pt = D2D_POINT_2F {
+                                    x: (rect.left + rad) + rad * ang.cos(),
+                                    y: (rect.top + rad) + rad * ang.sin(),
+                                };
+                                push_arc(last_pt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    sink.EndFigure(if progress >= 0.996 {
+        D2D1_FIGURE_END_CLOSED
+    } else {
+        D2D1_FIGURE_END_OPEN
+    });
+    sink.Close()?;
+    Ok((geom.into(), last_pt))
+}
+
+unsafe fn decode_image_bytes_to_bitmap(
+    renderer: &OpticalRenderer,
+    bytes: &[u8],
+    max_width: u32,
+) -> Option<ID2D1Bitmap1> {
+    if bytes.is_empty() {
+        return None;
+    }
     let wic: IWICImagingFactory =
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
     let com_stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).ok()?;
     let mut written = 0u32;
     if com_stream
-        .Write(
-            APP_ICON_PNG.as_ptr() as *const _,
-            APP_ICON_PNG.len() as u32,
-            Some(&mut written),
-        )
+        .Write(bytes.as_ptr() as *const _, bytes.len() as u32, Some(&mut written))
         .is_err()
         || written == 0
     {
@@ -3357,10 +3779,30 @@ unsafe fn decode_embedded_app_icon(renderer: &OpticalRenderer) -> Option<ID2D1Bi
         .CreateDecoderFromStream(&com_stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
         .ok()?;
     let frame = decoder.GetFrame(0).ok()?;
+    let mut orig_w = 0u32;
+    let mut orig_h = 0u32;
+    frame.GetSize(&mut orig_w, &mut orig_h).ok()?;
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+
+    let (target_w, target_h, source): (u32, u32, IWICBitmapSource) = if orig_w > max_width && max_width > 0 {
+        let scaled_h = ((orig_h as f64 * max_width as f64) / orig_w as f64)
+            .round()
+            .max(1.0) as u32;
+        let scaler = wic.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(&frame, max_width, scaled_h, WICBitmapInterpolationModeFant)
+            .ok()?;
+        (max_width, scaled_h, scaler.cast::<IWICBitmapSource>().ok()?)
+    } else {
+        (orig_w, orig_h, frame.cast::<IWICBitmapSource>().ok()?)
+    };
+
     let converter = wic.CreateFormatConverter().ok()?;
     converter
         .Initialize(
-            &frame,
+            &source,
             &GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone,
             None,
@@ -3368,22 +3810,43 @@ unsafe fn decode_embedded_app_icon(renderer: &OpticalRenderer) -> Option<ID2D1Bi
             WICBitmapPaletteTypeCustom,
         )
         .ok()?;
-    let mut w = 0u32;
-    let mut h = 0u32;
-    converter.GetSize(&mut w, &mut h).ok()?;
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let stride = w * 4;
-    let mut pixels = vec![0u8; (stride * h) as usize];
+    let stride = target_w * 4;
+    let mut pixels = vec![0u8; (stride * target_h) as usize];
     converter
         .CopyPixels(std::ptr::null(), stride, &mut pixels)
         .ok()?;
     renderer.upload_bitmap(&IconBitmap {
-        width: w,
-        height: h,
+        width: target_w,
+        height: target_h,
         pixels,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_crop_preserves_aspect_and_bounds() {
+        let src = compute_cover_src_rect(1024.0, 210.0, 420.0, 40.0);
+        assert!(src.left >= 0.0 && src.right <= 1024.0);
+        assert!(src.top >= 0.0 && src.bottom <= 210.0);
+        let src_ratio = (src.right - src.left) / (src.bottom - src.top);
+        assert!((src_ratio - (420.0 / 40.0)).abs() < 0.05);
+    }
+
+    #[test]
+    fn border_progress_endpoint_traces_rounded_rect_perimeter() {
+        let r = RectF::new(0.0, 0.0, 200.0, 40.0);
+        let (x0, y0) = compute_border_progress_endpoint(r, 8.0, 0.0);
+        assert!((x0 - 8.0).abs() < 0.1 && (y0 - 0.0).abs() < 0.1);
+
+        let (x_mid, y_mid) = compute_border_progress_endpoint(r, 8.0, 0.5);
+        assert!((x_mid - 192.0).abs() < 1.0 && (y_mid - 40.0).abs() < 0.5);
+
+        let (x_end, y_end) = compute_border_progress_endpoint(r, 8.0, 1.0);
+        assert!((x_end - 8.0).abs() < 0.5 && (y_end - 0.0).abs() < 0.5);
+    }
 }
 
 // Keep unused imports suppressed cleanly if needed
