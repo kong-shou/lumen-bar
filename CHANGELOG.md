@@ -5,6 +5,21 @@ All notable changes to **LumenBar** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.3.0] - 2026-12-12
+
+### Added
+- **频谱显示开关 / Spectrum Display Toggle**: Added a persistent `spectrum_enabled` toggle controlled directly by left-clicking the 3-bar equalizer micro-button on the strip (replacing its style-switching action and showing a dimmed slashed OFF icon state) as well as the `频谱开关` / `Spectrum` chip in the optical right-click menu. Clicking or scrolling the spectrum canvas continues to cycle the 6 optical spectrum styles while enabled, and Compact mode automatically expands the text/lyric width when the spectrum is hidden.
+- **窗口节奏闪动开关 / Window & Border Beat Pulse Toggle**: Added a persistent `window_pulse` option (`窗口闪动` / `Border Pulse`, enabled by default) in config and the optical right-click menu to toggle beat-reactive border, outer halo, progress bloom, and album-art pulsing while preserving a calm static rim.
+- **全屏 / 游戏免打扰开关 / Fullscreen & Game Do-Not-Disturb Toggle**: Added a persistent `hide_in_fullscreen` option (`全屏 / 游戏免打扰` / `Hide in Fullscreen / Games`, enabled by default) so users can choose whether LumenBar auto-hides or remains visible during fullscreen apps and games.
+- **滚轮切换媒体应用 / Mouse-Wheel Media App Switching**: Scrolling the mouse wheel over the playback info area (album art, track title/subtitle, transport buttons, or Optical Focus reveal capsule) cycles smoothly across all active Windows SMTC media apps with stable session ordering, pinned transport control, automatic fallback when a pinned app closes, and localized toast feedback.
+
+### Fixed
+- **歌词跟随播放进度同步滚动 / Playback-Synced Lyric Scrolling**: Replaced fixed-speed ping-pong marquee scrolling on inline taskbar lyrics (and overflowing floating lyrics) with horizontal scroll tracking tied directly to karaoke playback progress, keeping the currently sung phrase centered in view across fast, slow, and bilingual lines.
+- **专辑封面同步延迟与错图修复 / Delayed & Mismatched SMTC Album Cover Updates**: Added byte-level FNV-1a thumbnail change detection with fast post-switch SMTC polling (`250ms` when missing or matching the previous track) plus `Arc::ptr_eq`-safe bitmap caching in the renderer so async cover updates never display a stale cover or skip updates on allocator reuse.
+- **短曲与纯音乐进度条狂飙修复 / Short & Instrumental Track Progress Racing**: Removed KRC duration fabrication from opening credit timestamps (`parse_krc`), enforced authoritative duration precedence (SMTC / NetEase local `playingList` / UIA player bar duration over lyric-inferred fallbacks), and bumped `LYRICS_CACHE_VERSION = 2` to auto-heal previously cached `.krc` entries.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

@@ -138,6 +138,7 @@ impl TaskbarTracker {
         own_hwnd: HWND,
         target_monitor: usize,
         dock_alignment: DockAlignment,
+        hide_in_fullscreen: bool,
     ) -> TaskbarGeometry {
         *self.probe_req.lock() = (target_monitor, dock_alignment);
 
@@ -192,17 +193,9 @@ impl TaskbarTracker {
 
             let tb_visible = IsWindowVisible(tb_hwnd).as_bool();
             let auto_hidden = tb_rect.top >= mon_rect.bottom - 4 || tb_height < 24;
-            let fullscreen = is_fullscreen_active(own_hwnd, tb_hwnd, mon_rect);
-            let should_hide = !tb_visible || auto_hidden || fullscreen;
-            let hide_reason = if !tb_visible {
-                "tb_not_visible"
-            } else if auto_hidden {
-                "tb_auto_hidden"
-            } else if fullscreen {
-                "fullscreen_active"
-            } else {
-                ""
-            };
+            let fullscreen = hide_in_fullscreen && is_fullscreen_active(own_hwnd, tb_hwnd, mon_rect);
+            let (should_hide, hide_reason) =
+                resolve_strip_visibility(tb_visible, auto_hidden, fullscreen, hide_in_fullscreen);
 
             let is_light_theme = read_system_uses_light_theme();
 
@@ -484,6 +477,23 @@ unsafe fn probe_taskbar_blank_uia(
     })
 }
 
+pub fn resolve_strip_visibility(
+    tb_visible: bool,
+    auto_hidden: bool,
+    fullscreen_detected: bool,
+    hide_in_fullscreen: bool,
+) -> (bool, &'static str) {
+    if !tb_visible {
+        (true, "tb_not_visible")
+    } else if auto_hidden {
+        (true, "tb_auto_hidden")
+    } else if hide_in_fullscreen && fullscreen_detected {
+        (true, "fullscreen_active")
+    } else {
+        (false, "")
+    }
+}
+
 unsafe fn is_fullscreen_active(own_hwnd: HWND, tb_hwnd: HWND, monitor_rect: RECT) -> bool {
     if let Ok(state) = SHQueryUserNotificationState() {
         if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
@@ -583,6 +593,27 @@ mod tests {
         assert_eq!(
             select_dock_span((8, 60), right, true, DockAlignment::LeftBlank, 120),
             right
+        );
+    }
+
+    #[test]
+    fn fullscreen_dnd_toggle_controls_hide_behavior() {
+        assert_eq!(
+            resolve_strip_visibility(true, false, true, true),
+            (true, "fullscreen_active")
+        );
+        assert_eq!(
+            resolve_strip_visibility(true, false, true, false),
+            (false, "")
+        );
+        // Taskbar visibility & auto-hide still take precedence even when fullscreen DND is off
+        assert_eq!(
+            resolve_strip_visibility(false, false, false, false),
+            (true, "tb_not_visible")
+        );
+        assert_eq!(
+            resolve_strip_visibility(true, true, true, false),
+            (true, "tb_auto_hidden")
         );
     }
 }

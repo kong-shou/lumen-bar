@@ -259,6 +259,8 @@ struct AppState {
     last_layout: Option<ComputedLayout>,
     started_at: Instant,
     last_track_revision: u64,
+    last_session_switch_seq: u64,
+    last_media_switch_at: Option<Instant>,
     track_reveal_until: Instant,
     reveal_alpha_anim: f32,
     is_hovered: bool,
@@ -334,7 +336,12 @@ fn main() {
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         TASKBAR_CREATED_MSG.store(taskbar_created_msg, Ordering::Relaxed);
 
-        let initial_geo = tracker.query(HWND::default(), cfg.target_monitor, cfg.dock_alignment);
+        let initial_geo = tracker.query(
+            HWND::default(),
+            cfg.target_monitor,
+            cfg.dock_alignment,
+            cfg.hide_in_fullscreen,
+        );
         let init_w = initial_geo.available_width.clamp(120, 520);
         let init_h = initial_geo.taskbar_height.max(36);
 
@@ -403,6 +410,8 @@ fn main() {
             last_layout: None,
             started_at: Instant::now(),
             last_track_revision: 0,
+            last_session_switch_seq: 0,
+            last_media_switch_at: None,
             track_reveal_until: Instant::now(),
             reveal_alpha_anim: 0.0,
             is_hovered: false,
@@ -839,14 +848,30 @@ fn on_left_click(x: f32, y: f32) {
                 HitTarget::Next => {
                     let _ = s.media_cmd.send(MediaCommand::Next);
                 }
-                HitTarget::Spectrum | HitTarget::StyleBtn => {
-                    s.cfg.optical_style = s.cfg.optical_style.next();
+                HitTarget::StyleBtn => {
+                    s.cfg.spectrum_enabled = !s.cfg.spectrum_enabled;
                     s.cfg.save();
                     let lang = resolve_language(s.cfg.ui_language);
+                    let msg = if s.cfg.spectrum_enabled {
+                        tr(lang, "已开启频谱显示", "Spectrum On")
+                    } else {
+                        tr(lang, "已关闭频谱显示", "Spectrum Off")
+                    };
                     s.toast_text = Some((
-                        s.cfg.optical_style.label_i18n(lang).to_string(),
-                        Instant::now() + Duration::from_millis(1400),
+                        msg.to_string(),
+                        Instant::now() + Duration::from_millis(1300),
                     ));
+                }
+                HitTarget::Spectrum => {
+                    if s.cfg.spectrum_enabled {
+                        s.cfg.optical_style = s.cfg.optical_style.next();
+                        s.cfg.save();
+                        let lang = resolve_language(s.cfg.ui_language);
+                        s.toast_text = Some((
+                            s.cfg.optical_style.label_i18n(lang).to_string(),
+                            Instant::now() + Duration::from_millis(1400),
+                        ));
+                    }
                 }
                 HitTarget::Art | HitTarget::ModeBtn => {
                     begin_layout_morph(s);
@@ -886,6 +911,21 @@ fn on_mouse_wheel(delta: f32) {
         if let Some(ref mut s) = *cell.borrow_mut() {
             let step = delta * 0.05;
             let lang = resolve_language(s.cfg.ui_language);
+            let on_media_info = matches!(
+                s.hovered_target,
+                HitTarget::Text
+                    | HitTarget::Art
+                    | HitTarget::Prev
+                    | HitTarget::PlayPause
+                    | HitTarget::Next
+            ) || s
+                .last_layout
+                .as_ref()
+                .and_then(|l| l.reveal_capsule_rect)
+                .zip(s.last_hover_pos)
+                .map(|(r, (hx, hy))| r.contains(hx, hy))
+                .unwrap_or(false);
+
             if let HitTarget::SourcePill(pid) = s.hovered_target {
                 let _ = s
                     .session_cmd
@@ -894,7 +934,7 @@ fn on_mouse_wheel(delta: f32) {
                     tr(lang, "已调节音源音量", "Volume adjusted").to_string(),
                     Instant::now() + Duration::from_millis(1100),
                 ));
-            } else if s.hovered_target == HitTarget::Spectrum {
+            } else if s.hovered_target == HitTarget::Spectrum && s.cfg.spectrum_enabled {
                 if delta > 0.0 {
                     s.cfg.optical_style = s.cfg.optical_style.next();
                 } else {
@@ -906,6 +946,30 @@ fn on_mouse_wheel(delta: f32) {
                     s.cfg.optical_style.label_i18n(lang).to_string(),
                     Instant::now() + Duration::from_millis(1300),
                 ));
+            } else if on_media_info && delta.abs() >= 0.1 {
+                let now = Instant::now();
+                let debounced = s
+                    .last_media_switch_at
+                    .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(120));
+                if !debounced {
+                    s.last_media_switch_at = Some(now);
+                    let count = s.smtc.lock().session_count;
+                    if count == 0 {
+                        s.toast_text = Some((
+                            tr(lang, "暂无可切换的媒体应用", "No active media apps").to_string(),
+                            now + Duration::from_millis(1200),
+                        ));
+                    } else if count == 1 {
+                        s.toast_text = Some((
+                            tr(lang, "当前仅检测到 1 个媒体应用", "Only 1 active media app").to_string(),
+                            now + Duration::from_millis(1200),
+                        ));
+                    } else {
+                        let _ = s
+                            .media_cmd
+                            .send(MediaCommand::SwitchSession(if delta < 0.0 { 1 } else { -1 }));
+                    }
+                }
             }
         }
     });
@@ -1047,10 +1111,23 @@ fn process_menu_events() {
                                     ));
                                 }
                                 MenuHit::Style(st) => {
+                                    s.cfg.spectrum_enabled = true;
                                     s.cfg.optical_style = st;
                                     s.toast_text = Some((
                                         st.label_i18n(lang).to_string(),
                                         Instant::now() + Duration::from_millis(1400),
+                                    ));
+                                }
+                                MenuHit::ToggleSpectrum => {
+                                    s.cfg.spectrum_enabled = !s.cfg.spectrum_enabled;
+                                    let msg = if s.cfg.spectrum_enabled {
+                                        tr(lang, "已开启频谱显示", "Spectrum On")
+                                    } else {
+                                        tr(lang, "已关闭频谱显示", "Spectrum Off")
+                                    };
+                                    s.toast_text = Some((
+                                        msg.to_string(),
+                                        Instant::now() + Duration::from_millis(1300),
                                     ));
                                 }
                                 MenuHit::ToggleMirror => {
@@ -1063,6 +1140,18 @@ fn process_menu_events() {
                                     s.toast_text = Some((
                                         msg.to_string(),
                                         Instant::now() + Duration::from_millis(1200),
+                                    ));
+                                }
+                                MenuHit::ToggleWindowPulse => {
+                                    s.cfg.window_pulse = !s.cfg.window_pulse;
+                                    let msg = if s.cfg.window_pulse {
+                                        tr(lang, "窗口节奏闪动：开启", "Border Pulse: On")
+                                    } else {
+                                        tr(lang, "窗口节奏闪动：关闭", "Border Pulse: Off")
+                                    };
+                                    s.toast_text = Some((
+                                        msg.to_string(),
+                                        Instant::now() + Duration::from_millis(1300),
                                     ));
                                 }
                                 MenuHit::SensitivityDelta(delta) => {
@@ -1228,6 +1317,26 @@ fn process_menu_events() {
                                         Instant::now() + Duration::from_millis(1400),
                                     ));
                                 }
+                                MenuHit::ToggleHideFullscreen => {
+                                    s.cfg.hide_in_fullscreen = !s.cfg.hide_in_fullscreen;
+                                    let msg = if s.cfg.hide_in_fullscreen {
+                                        tr(
+                                            lang,
+                                            "全屏 / 游戏免打扰：开启",
+                                            "Fullscreen / Game DND: On",
+                                        )
+                                    } else {
+                                        tr(
+                                            lang,
+                                            "全屏 / 游戏免打扰：关闭",
+                                            "Fullscreen / Game DND: Off",
+                                        )
+                                    };
+                                    s.toast_text = Some((
+                                        msg.to_string(),
+                                        Instant::now() + Duration::from_millis(1400),
+                                    ));
+                                }
                                 MenuHit::ToggleDrawer => {
                                     begin_layout_morph(s);
                                     s.cfg.inline_drawer_open = !s.cfg.inline_drawer_open;
@@ -1326,9 +1435,12 @@ unsafe fn on_render_tick() {
             }
         }
 
-        let mut geo = s
-            .tracker
-            .query(s.hwnd, s.cfg.target_monitor, s.cfg.dock_alignment);
+        let mut geo = s.tracker.query(
+            s.hwnd,
+            s.cfg.target_monitor,
+            s.cfg.dock_alignment,
+            s.cfg.hide_in_fullscreen,
+        );
         if s.smoke_test && (geo.should_hide || geo.available_width < 88) {
             geo = TaskbarGeometry::default();
         }
@@ -1357,6 +1469,18 @@ unsafe fn on_render_tick() {
         let mut sess = s.sessions.lock().clone();
         let smtc = s.smtc.lock().clone();
         let mut media = fuse_media_state(&smtc, &sess, spec.is_silent, geo.is_light_theme);
+        if smtc.session_switch_seq != s.last_session_switch_seq {
+            s.last_session_switch_seq = smtc.session_switch_seq;
+            s.track_reveal_until = Instant::now() + Duration::from_millis(4500);
+            let idx = smtc.session_index.max(1);
+            let total = smtc.session_count.max(idx);
+            let label = format!(
+                "{}{} ({idx}/{total})",
+                tr(lang, "媒体源：", "Media: "),
+                media.source_label
+            );
+            s.toast_text = Some((label, Instant::now() + Duration::from_millis(1600)));
+        }
 
         // Lock drawer pill order while the user's cursor is inside the drawer so clicks/peaks never swap pills under the pointer
         let hovering_drawer = s.dragging_volume.is_some()
@@ -1486,9 +1610,9 @@ unsafe fn on_render_tick() {
             if needs_uia {
                 let sample = s.uia_progress.latest();
                 if let Some(ref rd) = sample {
-                    if rd.track_key == s.last_lyric_track_key && media.duration_secs <= 1.0 {
+                    if rd.track_key == s.last_lyric_track_key {
                         if let Some(dur) = rd.duration_secs {
-                            if dur > 1.0 {
+                            if dur > 1.0 && (media.duration_secs <= 1.0 || rd.duration_from_player) {
                                 media.duration_secs = dur;
                             }
                         }
@@ -1558,9 +1682,16 @@ unsafe fn on_render_tick() {
             return;
         }
 
+        let active_spectrum_enabled = if s.smoke_test {
+            true
+        } else {
+            s.cfg.spectrum_enabled
+        };
+
         let target_layout = compute_layout(
             active_mode,
             active_drawer,
+            active_spectrum_enabled,
             geo.available_width,
             geo.taskbar_height,
             geo.dpi_scale,
@@ -1746,8 +1877,10 @@ unsafe fn on_render_tick() {
                 custom_bg_enabled: s.cfg.custom_bg_enabled,
                 custom_bg_path: &s.cfg.custom_bg_path,
                 custom_bg_opacity: s.cfg.custom_bg_opacity,
+                spectrum_enabled: active_spectrum_enabled,
                 spectrum_sensitivity: s.cfg.spectrum_sensitivity,
                 spectrum_mirror: s.cfg.spectrum_mirror,
+                window_pulse: s.cfg.window_pulse,
                 lang,
                 status_toast: toast_ref,
                 toast_alpha,
@@ -1878,6 +2011,7 @@ mod tests {
             pos_secs: 15.0,
             duration_secs: Some(200.0),
             is_exact_float: false,
+            duration_from_player: true,
             sampled_at: t0,
         };
         let p1 = reconcile_uia_clock(&mut clock, "track1", true, 1.0, 200.0, Some(&s1), t0)
@@ -1891,6 +2025,7 @@ mod tests {
             pos_secs: 15.0,
             duration_secs: Some(200.0),
             is_exact_float: false,
+            duration_from_player: true,
             sampled_at: t1,
         };
         let p2 = reconcile_uia_clock(&mut clock, "track1", true, 1.0, 200.0, Some(&s2), t1)
@@ -1904,6 +2039,7 @@ mod tests {
             pos_secs: 95.0,
             duration_secs: Some(200.0),
             is_exact_float: false,
+            duration_from_player: true,
             sampled_at: t2,
         };
         let p3 = reconcile_uia_clock(&mut clock, "track1", true, 1.0, 200.0, Some(&s3), t2)
@@ -1917,6 +2053,7 @@ mod tests {
             pos_secs: 12.0,
             duration_secs: Some(200.0),
             is_exact_float: false,
+            duration_from_player: true,
             sampled_at: t3,
         };
         let p4 = reconcile_uia_clock(&mut clock, "track1", false, 1.0, 200.0, Some(&s4), t3)

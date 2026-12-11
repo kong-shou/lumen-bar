@@ -221,14 +221,17 @@ pub struct AppConfig {
     pub custom_bg_enabled: bool,
     pub custom_bg_path: String,
     pub custom_bg_opacity: f32,
+    pub spectrum_enabled: bool,
     pub spectrum_sensitivity: f32,
     pub spectrum_mirror: bool,
+    pub window_pulse: bool,
     pub dock_alignment: DockAlignment,
     pub target_monitor: usize,
     pub ui_language: UiLanguage,
     pub inline_drawer_open: bool,
     pub horizontal_offset: i32,
     pub auto_start: bool,
+    pub hide_in_fullscreen: bool,
 }
 
 impl Default for AppConfig {
@@ -243,14 +246,17 @@ impl Default for AppConfig {
             custom_bg_enabled: true,
             custom_bg_path: String::new(),
             custom_bg_opacity: 0.75,
+            spectrum_enabled: true,
             spectrum_sensitivity: 1.0,
             spectrum_mirror: true,
+            window_pulse: true,
             dock_alignment: DockAlignment::Auto,
             target_monitor: 0,
             ui_language: UiLanguage::Auto,
             inline_drawer_open: false,
             horizontal_offset: 0,
             auto_start: false,
+            hide_in_fullscreen: true,
         }
     }
 }

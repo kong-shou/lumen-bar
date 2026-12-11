@@ -90,8 +90,10 @@ pub struct RenderState<'a> {
     pub custom_bg_enabled: bool,
     pub custom_bg_path: &'a str,
     pub custom_bg_opacity: f32,
+    pub spectrum_enabled: bool,
     pub spectrum_sensitivity: f32,
     pub spectrum_mirror: bool,
+    pub window_pulse: bool,
     #[allow(dead_code)]
     pub lang: ResolvedLang,
     pub status_toast: Option<&'a str>,
@@ -155,7 +157,7 @@ pub struct OpticalRenderer {
     menu_item_fmt: IDWriteTextFormat,
     menu_row_fmt: IDWriteTextFormat,
     round_stroke: windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle,
-    cached_art_ptr: usize,
+    cached_art_src: Option<Arc<IconBitmap>>,
     cached_art_bmp: Option<ID2D1Bitmap1>,
     app_icon_bmp: Option<ID2D1Bitmap1>,
     default_bg_bmp: Option<ID2D1Bitmap1>,
@@ -341,7 +343,7 @@ impl OpticalRenderer {
                 menu_item_fmt,
                 menu_row_fmt,
                 round_stroke: round_stroke.into(),
-                cached_art_ptr: 0,
+                cached_art_src: None,
                 cached_art_bmp: None,
                 app_icon_bmp: None,
                 default_bg_bmp: None,
@@ -593,7 +595,7 @@ impl OpticalRenderer {
             if let Some(r) = state.layout.style_btn_rect {
                 self.draw_micro_btn(
                     r,
-                    MicroGlyph::Prism,
+                    MicroGlyph::Prism(state.spectrum_enabled),
                     state.hovered == HitTarget::StyleBtn,
                     state.is_light_theme,
                     micro_alpha,
@@ -669,13 +671,12 @@ impl OpticalRenderer {
             radiusY: radius,
         };
 
-        let beat = if state.spectrum.is_silent {
-            0.0
-        } else {
-            (state.spectrum.bass_energy * 0.82 + state.spectrum.mid_energy * 0.18)
-                .clamp(0.0, 1.0)
-                .powf(1.1)
-        };
+        let beat = compute_window_beat_pulse(
+            state.window_pulse,
+            state.spectrum.is_silent,
+            state.spectrum.bass_energy,
+            state.spectrum.mid_energy,
+        );
 
         // Beat-reactive outer optical halo (matches the pulsing glow around the album art)
         let glow_pad = (0.8 + beat * 2.2) * s;
@@ -986,11 +987,11 @@ impl OpticalRenderer {
         if alpha <= 0.02 {
             return;
         }
-        let bass_pulse = if state.spectrum.is_silent {
-            0.0
-        } else {
-            state.spectrum.bass_energy.clamp(0.0, 1.0)
-        };
+        let bass_pulse = compute_artwork_bass_pulse(
+            state.window_pulse,
+            state.spectrum.is_silent,
+            state.spectrum.bass_energy,
+        );
         let glow_pad = (1.5 + bass_pulse * 2.5) * s;
         let glow_rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
@@ -1016,10 +1017,13 @@ impl OpticalRenderer {
         };
 
         if let Some(art) = &state.media.icon_or_art {
-            let ptr = Arc::as_ptr(art) as usize;
-            if ptr != self.cached_art_ptr {
+            let same_art = self
+                .cached_art_src
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, art));
+            if !same_art {
                 self.cached_art_bmp = self.upload_bitmap(art);
-                self.cached_art_ptr = ptr;
+                self.cached_art_src = Some(Arc::clone(art));
             }
             if let Some(bmp) = &self.cached_art_bmp {
                 if let Ok(geom) = self.d2d_factory.CreateRoundedRectangleGeometry(&rr) {
@@ -1055,6 +1059,9 @@ impl OpticalRenderer {
                 }
                 return;
             }
+        } else {
+            self.cached_art_src = None;
+            self.cached_art_bmp = None;
         }
 
         // Embedded minimalist LumenBar squircle icon when no artwork/icon is present
@@ -1162,12 +1169,11 @@ impl OpticalRenderer {
                 if let Some(prev_txt) = prev_inline {
                     let out_a = ((1.0 - anim_t * 1.25).clamp(0.0, 1.0)) * alpha;
                     let out_dy = -slide_dist * ease_out_cubic(anim_t);
-                    self.draw_marquee_text_offset(
+                    self.draw_text_at_end_offset(
                         &prev_txt,
                         &self.title_fmt,
                         rect,
                         col_a(lyric_base_rgb, 0.92 * out_a),
-                        state.time_secs,
                         out_dy,
                         s,
                     );
@@ -1184,7 +1190,6 @@ impl OpticalRenderer {
                     lyric_base_rgb,
                     in_a,
                     state.is_light_theme,
-                    state.time_secs,
                     in_dy,
                     s,
                 );
@@ -1199,7 +1204,6 @@ impl OpticalRenderer {
                     lyric_base_rgb,
                     alpha,
                     state.is_light_theme,
-                    state.time_secs,
                     0.0,
                     s,
                 );
@@ -1227,12 +1231,11 @@ impl OpticalRenderer {
             if let Some(prev_txt) = prev_inline {
                 let out_a = ((1.0 - anim_t * 1.25).clamp(0.0, 1.0)) * alpha;
                 let out_dy = -slide_dist * ease_out_cubic(anim_t);
-                self.draw_marquee_text_offset(
+                self.draw_text_at_end_offset(
                     &prev_txt,
                     &self.sub_fmt,
                     sub_r,
                     col_a(lyric_base_rgb, 0.92 * out_a),
-                    state.time_secs * 0.85,
                     out_dy,
                     s,
                 );
@@ -1249,7 +1252,6 @@ impl OpticalRenderer {
                 lyric_base_rgb,
                 in_a,
                 state.is_light_theme,
-                state.time_secs * 0.85,
                 in_dy,
                 s,
             );
@@ -1264,7 +1266,6 @@ impl OpticalRenderer {
                 lyric_base_rgb,
                 alpha,
                 state.is_light_theme,
-                state.time_secs * 0.85,
                 0.0,
                 s,
             );
@@ -1293,7 +1294,6 @@ impl OpticalRenderer {
         base_rgb: RgbColor,
         alpha: f32,
         is_light_theme: bool,
-        time_secs: f32,
         offset_y: f32,
         s: f32,
     ) {
@@ -1330,25 +1330,13 @@ impl OpticalRenderer {
         };
 
         let box_w = rect.width();
-        let overflow = metrics.width - box_w;
-        let offset_x = if overflow > 4.0 * s {
-            let speed = 22.0 * s;
-            let travel_t = overflow / speed;
-            let pause_t = 2.0;
-            let cycle = travel_t * 2.0 + pause_t * 2.0;
-            let t = time_secs % cycle;
-            if t < pause_t {
-                0.0
-            } else if t < pause_t + travel_t {
-                -((t - pause_t) * speed)
-            } else if t < pause_t * 2.0 + travel_t {
-                -overflow
-            } else {
-                -(overflow - (t - pause_t * 2.0 - travel_t) * speed)
-            }
-        } else {
-            0.0
-        };
+        let offset_x = compute_lyric_follow_scroll_x(
+            metrics.width,
+            orig_w,
+            box_w,
+            karaoke_progress,
+            s,
+        );
 
         let dim_col = if is_light_theme {
             D2D1_COLOR_F { r: 0.25, g: 0.28, b: 0.36, a: 0.72 * alpha }
@@ -1404,6 +1392,51 @@ impl OpticalRenderer {
             }
             self.d2d_ctx.PopAxisAlignedClip();
         }
+        self.d2d_ctx.PopAxisAlignedClip();
+    }
+
+    unsafe fn draw_text_at_end_offset(
+        &self,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: RectF,
+        color: D2D1_COLOR_F,
+        offset_y: f32,
+        s: f32,
+    ) {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return;
+        }
+        let Ok(layout) = self.dwrite_factory.CreateTextLayout(
+            &wide,
+            fmt,
+            10_000.0,
+            rect.height().max(8.0),
+        ) else {
+            return;
+        };
+        let mut metrics = Default::default();
+        if layout.GetMetrics(&mut metrics).is_err() {
+            return;
+        }
+        let Ok(brush) = self.d2d_rt.CreateSolidColorBrush(&color, None) else {
+            return;
+        };
+        let overflow = metrics.width - rect.width();
+        let offset_x = if overflow > 4.0 * s { -overflow } else { 0.0 };
+
+        self.d2d_ctx
+            .PushAxisAlignedClip(&to_d2d_rect(rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        self.d2d_ctx.DrawTextLayout(
+            D2D_POINT_2F {
+                x: rect.left + offset_x,
+                y: rect.top + offset_y,
+            },
+            &layout,
+            &brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
         self.d2d_ctx.PopAxisAlignedClip();
     }
 
@@ -1479,6 +1512,9 @@ impl OpticalRenderer {
         palette: &OpticalPalette,
         s: f32,
     ) {
+        if !state.spectrum_enabled {
+            return;
+        }
         let rect = state.layout.spectrum_rect;
         if rect.width() < 12.0 || rect.height() < 8.0 {
             return;
@@ -2309,14 +2345,33 @@ impl OpticalRenderer {
         let r = rect.width().min(rect.height()) * 0.28;
 
         match glyph {
-            MicroGlyph::Prism => {
-                // 3 miniature equalizer bars
+            MicroGlyph::Prism(enabled) => {
+                // 3 miniature equalizer bars; dimmed with diagonal slash when spectrum display is off
+                let bar_brush = if enabled {
+                    None
+                } else {
+                    let dim = D2D1_COLOR_F {
+                        a: (fg.a * 0.42).clamp(0.0, 1.0),
+                        ..fg
+                    };
+                    self.d2d_rt.CreateSolidColorBrush(&dim, None).ok()
+                };
+                let bars_fg = bar_brush.as_ref().unwrap_or(&brush);
                 for (dx, h) in [(-r * 0.8, r * 0.7), (0.0, r * 1.15), (r * 0.8, r * 0.85)] {
                     self.d2d_ctx.DrawLine(
                         D2D_POINT_2F { x: cx + dx, y: cy + r * 0.8 },
                         D2D_POINT_2F { x: cx + dx, y: cy + r * 0.8 - h * 1.5 },
-                        &brush,
+                        bars_fg,
                         1.5 * s,
+                        Some(&self.round_stroke),
+                    );
+                }
+                if !enabled {
+                    self.d2d_ctx.DrawLine(
+                        D2D_POINT_2F { x: cx - r * 1.15, y: cy + r * 0.95 },
+                        D2D_POINT_2F { x: cx + r * 1.15, y: cy - r * 0.95 },
+                        &brush,
+                        1.35 * s,
                         Some(&self.round_stroke),
                     );
                 }
@@ -2912,8 +2967,10 @@ impl OpticalRenderer {
                     let is_hovered = ms.hovered == Some(chip.hit);
                     let is_selected = match chip.hit {
                         MenuHit::Mode(m) => ms.cfg.layout_mode == m,
-                        MenuHit::Style(st) => ms.cfg.optical_style == st,
+                        MenuHit::Style(st) => ms.cfg.spectrum_enabled && ms.cfg.optical_style == st,
+                        MenuHit::ToggleSpectrum => ms.cfg.spectrum_enabled,
                         MenuHit::ToggleMirror => ms.cfg.spectrum_mirror,
+                        MenuHit::ToggleWindowPulse => ms.cfg.window_pulse,
                         MenuHit::Theme(th) => ms.cfg.color_theme == th,
                         MenuHit::Lyrics(lm) => ms.cfg.lyrics_mode == lm,
                         MenuHit::ToggleTranslation => ms.cfg.show_lyric_translation,
@@ -2921,6 +2978,7 @@ impl OpticalRenderer {
                         MenuHit::BgSample => ms.cfg.custom_bg_enabled && ms.cfg.custom_bg_path.is_empty(),
                         MenuHit::BgPickFile => ms.cfg.custom_bg_enabled && !ms.cfg.custom_bg_path.is_empty(),
                         MenuHit::Dock(d) => ms.cfg.dock_alignment == d,
+                        MenuHit::ToggleHideFullscreen => ms.cfg.hide_in_fullscreen,
                         MenuHit::ToggleDrawer => ms.cfg.inline_drawer_open,
                         MenuHit::ToggleAutoStart => ms.cfg.auto_start,
                         MenuHit::CheckUpdate => ms.update_available_ver.is_some(),
@@ -3064,7 +3122,10 @@ impl OpticalRenderer {
                     } else if is_row {
                         let has_checkbox = matches!(
                             chip.hit,
-                            MenuHit::ToggleTranslation | MenuHit::ToggleDrawer | MenuHit::ToggleAutoStart
+                            MenuHit::ToggleTranslation
+                                | MenuHit::ToggleHideFullscreen
+                                | MenuHit::ToggleDrawer
+                                | MenuHit::ToggleAutoStart
                         );
                         let mut text_left = cr.left + 10.0 * s;
                         if has_checkbox {
@@ -3451,7 +3512,6 @@ impl OpticalRenderer {
                             win_h as f32,
                             palette,
                             state.is_light_theme,
-                            state.time_secs,
                             s,
                         );
                     }
@@ -3479,7 +3539,6 @@ impl OpticalRenderer {
                 win_h as f32,
                 palette,
                 state.is_light_theme,
-                state.time_secs,
                 s,
             );
 
@@ -3534,7 +3593,6 @@ impl OpticalRenderer {
         win_h: f32,
         palette: &OpticalPalette,
         is_light_theme: bool,
-        time_secs: f32,
         s: f32,
     ) {
         let wide: Vec<u16> = text.encode_utf16().collect();
@@ -3568,34 +3626,81 @@ impl OpticalRenderer {
             }
         };
 
-        // If longer than max floating width, smoothly marquee-scroll on the single line
+        // If longer than max floating width, scroll in sync with karaoke playback position
         if text_w > box_rect.width() + 2.0 * s {
-            for (dx, dy) in [(-0.8, 0.8), (0.8, 0.8)] {
-                let sr = RectF::new(
-                    box_rect.left + dx * s,
-                    box_rect.top,
-                    box_rect.right + dx * s,
-                    box_rect.bottom,
+            if let Ok(layout) = self.dwrite_factory.CreateTextLayout(
+                &wide,
+                &self.lyric_main_fmt,
+                10_000.0,
+                box_rect.height().max(8.0),
+            ) {
+                let _ = layout.SetTextAlignment(
+                    windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_LEADING,
                 );
-                self.draw_marquee_text_offset(
-                    text,
-                    &self.lyric_main_fmt,
-                    sr,
-                    shadow_col,
-                    time_secs,
-                    offset_y + dy * s,
+                let mut m = Default::default();
+                let measured_w = if layout.GetMetrics(&mut m).is_ok() {
+                    m.width.max(text_w)
+                } else {
+                    text_w
+                };
+                let offset_x = compute_lyric_follow_scroll_x(
+                    measured_w,
+                    orig_w,
+                    box_rect.width(),
+                    karaoke_progress,
                     s,
                 );
+                let draw_x = box_rect.left + offset_x;
+                let draw_y = box_rect.top + offset_y;
+
+                self.d2d_ctx.PushAxisAlignedClip(
+                    &to_d2d_rect(box_rect),
+                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+                if let Ok(sb) = self.d2d_rt.CreateSolidColorBrush(&shadow_col, None) {
+                    for (dx, dy) in [(-0.9, 0.8), (0.9, 0.8), (0.0, 1.2)] {
+                        self.d2d_ctx.DrawTextLayout(
+                            D2D_POINT_2F {
+                                x: draw_x + dx * s,
+                                y: draw_y + dy * s,
+                            },
+                            &layout,
+                            &sb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                }
+                if let Ok(ub) = self.d2d_rt.CreateSolidColorBrush(&unsung_col, None) {
+                    self.d2d_ctx.DrawTextLayout(
+                        D2D_POINT_2F { x: draw_x, y: draw_y },
+                        &layout,
+                        &ub,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+                let sweep_right = (draw_x + orig_w * karaoke_progress.clamp(0.0, 1.0))
+                    .min(box_rect.right);
+                if sweep_right > box_rect.left + 0.5 {
+                    let sweep_clip = D2D_RECT_F {
+                        left: box_rect.left,
+                        top: box_rect.top,
+                        right: sweep_right,
+                        bottom: box_rect.bottom,
+                    };
+                    self.d2d_ctx
+                        .PushAxisAlignedClip(&sweep_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    if let Ok(hb) = self.d2d_rt.CreateSolidColorBrush(&sung_col, None) {
+                        self.d2d_ctx.DrawTextLayout(
+                            D2D_POINT_2F { x: draw_x, y: draw_y },
+                            &layout,
+                            &hb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
+                    self.d2d_ctx.PopAxisAlignedClip();
+                }
+                self.d2d_ctx.PopAxisAlignedClip();
             }
-            self.draw_marquee_text_offset(
-                text,
-                &self.lyric_main_fmt,
-                box_rect,
-                sung_col,
-                time_secs,
-                offset_y,
-                s,
-            );
             return;
         }
 
@@ -3732,7 +3837,7 @@ enum TransportGlyph {
 
 #[derive(Clone, Copy)]
 enum MicroGlyph {
-    Prism,
+    Prism(bool),
     Mode,
     Drawer(usize),
     Collapse,
@@ -4377,6 +4482,103 @@ mod tests {
         let (x_end, y_end) = compute_border_progress_endpoint(r, 8.0, 1.0);
         assert!((x_end - 8.0).abs() < 0.5 && (y_end - 0.0).abs() < 0.5);
     }
+
+    #[test]
+    fn lyric_follow_scroll_tracks_sung_position_and_bilingual_tail() {
+        // Fits comfortably inside the viewport -> no horizontal scroll
+        assert_eq!(compute_lyric_follow_scroll_x(160.0, 160.0, 200.0, 0.5, 1.0), 0.0);
+
+        // Overflowing single-language line (400px in 200px viewport => overflow 200px)
+        let s0 = compute_lyric_follow_scroll_x(400.0, 400.0, 200.0, 0.2, 1.0);
+        let s1 = compute_lyric_follow_scroll_x(400.0, 400.0, 200.0, 0.5, 1.0);
+        let s2 = compute_lyric_follow_scroll_x(400.0, 400.0, 200.0, 0.85, 1.0);
+        let s3 = compute_lyric_follow_scroll_x(400.0, 400.0, 200.0, 1.0, 1.0);
+        assert_eq!(s0, 0.0);
+        assert!((s1 - (-96.0)).abs() < 1e-4);
+        assert!(s2 <= s1 && s2 >= -200.0);
+        assert_eq!(s3, -200.0);
+
+        // Overflowing bilingual line (orig 260px, total 500px in 200px box => overflow 300px)
+        let b_mid = compute_lyric_follow_scroll_x(500.0, 260.0, 200.0, 0.5, 1.0);
+        let active_x_on_screen = 260.0 * 0.5 + b_mid;
+        assert!(active_x_on_screen >= 200.0 * 0.27 && active_x_on_screen <= 200.0);
+        let b_end = compute_lyric_follow_scroll_x(500.0, 260.0, 200.0, 1.0, 1.0);
+        assert_eq!(b_end, -300.0);
+    }
+
+    #[test]
+    fn window_pulse_toggle_gates_chrome_and_artwork_beat() {
+        assert_eq!(compute_window_beat_pulse(false, false, 0.9, 0.8), 0.0);
+        assert_eq!(compute_artwork_bass_pulse(false, false, 0.9), 0.0);
+
+        assert_eq!(compute_window_beat_pulse(true, true, 0.9, 0.8), 0.0);
+        assert_eq!(compute_artwork_bass_pulse(true, true, 0.9), 0.0);
+
+        let chrome = compute_window_beat_pulse(true, false, 0.75, 0.50);
+        let artwork = compute_artwork_bass_pulse(true, false, 0.75);
+        assert!(chrome > 0.0 && chrome <= 1.0);
+        assert!((artwork - 0.75).abs() < 1e-6);
+    }
+}
+
+pub fn compute_window_beat_pulse(
+    enabled: bool,
+    is_silent: bool,
+    bass_energy: f32,
+    mid_energy: f32,
+) -> f32 {
+    if !enabled || is_silent {
+        0.0
+    } else {
+        (bass_energy * 0.82 + mid_energy * 0.18)
+            .clamp(0.0, 1.0)
+            .powf(1.1)
+    }
+}
+
+pub fn compute_artwork_bass_pulse(enabled: bool, is_silent: bool, bass_energy: f32) -> f32 {
+    if !enabled || is_silent {
+        0.0
+    } else {
+        bass_energy.clamp(0.0, 1.0)
+    }
+}
+
+pub fn compute_lyric_follow_scroll_x(
+    total_w: f32,
+    orig_w: f32,
+    box_w: f32,
+    karaoke_progress: f32,
+    dpi_scale: f32,
+) -> f32 {
+    let overflow = total_w - box_w;
+    if overflow <= 4.0 * dpi_scale.max(0.5) || box_w <= 1.0 {
+        return 0.0;
+    }
+
+    let p = karaoke_progress.clamp(0.0, 1.0);
+    let eff_orig_w = orig_w.clamp(1.0, total_w);
+    let sung_x = eff_orig_w * p;
+
+    // Anchor currently sung original character around 52% of the visible box so upcoming words stay ahead
+    let orig_follow = (sung_x - box_w * 0.52).max(0.0);
+
+    // When a bilingual translation extends further right, glide toward the tail while keeping sung_x visible
+    let target = if total_w > eff_orig_w + 4.0 * dpi_scale.max(0.5) {
+        let full_follow = (total_w * p - box_w * 0.52).max(0.0);
+        let base_cap = (sung_x - box_w * 0.28).max(0.0);
+        let safe_cap = if p < 0.88 {
+            base_cap
+        } else {
+            let tail_t = ((p - 0.88) / 0.12).clamp(0.0, 1.0);
+            base_cap + (overflow - base_cap) * tail_t
+        };
+        orig_follow.max(full_follow.min(safe_cap))
+    } else {
+        orig_follow
+    };
+
+    -target.clamp(0.0, overflow)
 }
 
 // Keep unused imports suppressed cleanly if needed

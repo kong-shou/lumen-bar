@@ -174,6 +174,7 @@ pub fn hit_test(layout: &ComputedLayout, x: f32, y: f32) -> HitTarget {
 pub fn compute_layout(
     mode: LayoutMode,
     inline_drawer_open: bool,
+    spectrum_enabled: bool,
     available_width_px: i32,
     taskbar_height_px: i32,
     dpi_scale: f32,
@@ -350,6 +351,13 @@ pub fn compute_layout(
             };
             let mode_btn = if rx - micro_sz > x + 100.0 * s {
                 let r = RectF::new(rx - micro_sz, micro_y, rx, micro_y + micro_sz);
+                rx -= micro_sz + micro_gap;
+                Some(r)
+            } else {
+                None
+            };
+            let style_btn = if rx - micro_sz > x + 100.0 * s {
+                let r = RectF::new(rx - micro_sz, micro_y, rx, micro_y + micro_sz);
                 rx -= micro_sz + 6.0 * s;
                 Some(r)
             } else {
@@ -403,7 +411,7 @@ pub fn compute_layout(
                 next_r,
                 spec_r,
                 bands,
-                None,
+                style_btn,
                 mode_btn,
                 drawer_btn,
                 capsule_r,
@@ -430,12 +438,18 @@ pub fn compute_layout(
             };
             let rx = drawer_btn.map(|r| r.left - 4.0 * s).unwrap_or(right_limit);
 
-            let spec_w = ((rx - x) * 0.46).clamp(48.0 * s, 88.0 * s);
-            let spec_r = RectF::new(x, pill_top + 4.0 * s, x + spec_w, pill_bottom - 4.0 * s);
-            x += spec_w + 6.0 * s;
+            let (spec_r, bands) = if spectrum_enabled {
+                let spec_w = ((rx - x) * 0.46).clamp(48.0 * s, 88.0 * s);
+                let sr = RectF::new(x, pill_top + 4.0 * s, x + spec_w, pill_bottom - 4.0 * s);
+                x += spec_w + 6.0 * s;
+                let b = ((sr.width() / (4.8 * s)).round() as usize).clamp(10, 18);
+                (sr, b)
+            } else {
+                let sr = RectF::new(x, pill_top + 4.0 * s, x, pill_bottom - 4.0 * s);
+                (sr, 10)
+            };
 
             let txt_r = RectF::new(x, pill_top + 2.0 * s, rx.max(x + 24.0 * s), pill_bottom - 2.0 * s);
-            let bands = ((spec_r.width() / (4.8 * s)).round() as usize).clamp(10, 18);
 
             (
                 Some(art),
@@ -756,6 +770,7 @@ mod tests {
                 let layout = compute_layout(
                     mode,
                     drawer,
+                    true,
                     avail_w,
                     tb_h,
                     1.0,
@@ -820,9 +835,9 @@ mod tests {
             track_revision: 1,
             has_audio: true,
         };
-        let std_l = compute_layout(LayoutMode::Standard, false, 640, 48, 1.0, &media, &[], 0.0);
-        let opt_l = compute_layout(LayoutMode::OpticalFocus, false, 640, 48, 1.0, &media, &[], 0.0);
-        let cmp_l = compute_layout(LayoutMode::Compact, false, 640, 48, 1.0, &media, &[], 0.0);
+        let std_l = compute_layout(LayoutMode::Standard, false, true, 640, 48, 1.0, &media, &[], 0.0);
+        let opt_l = compute_layout(LayoutMode::OpticalFocus, false, true, 640, 48, 1.0, &media, &[], 0.0);
+        let cmp_l = compute_layout(LayoutMode::Compact, false, true, 640, 48, 1.0, &media, &[], 0.0);
 
         for (from, to) in [(&std_l, &opt_l), (&opt_l, &cmp_l), (&cmp_l, &std_l)] {
             let mut prev_w = from.pill_rect.width();
@@ -927,5 +942,48 @@ mod tests {
         );
         assert!(!act_flt);
         assert_eq!(l1_flt, "Collateral");
+    }
+
+    #[test]
+    fn spectrum_toggle_layout_behavior() {
+        let media = UnifiedMediaState {
+            title: "Test".to_string(),
+            artist: "Artist".to_string(),
+            subtitle: "Artist".to_string(),
+            source_id: String::new(),
+            source_label: "Spotify".to_string(),
+            is_playing: true,
+            playback_rate: 1.0,
+            has_smtc_timeline: true,
+            can_control: true,
+            progress: Some(0.5),
+            position_secs: 30.0,
+            duration_secs: 60.0,
+            icon_or_art: None,
+            album_palette: None,
+            extra_sources_count: 0,
+            track_revision: 1,
+            has_audio: true,
+        };
+        let std_on = compute_layout(LayoutMode::Standard, false, true, 640, 48, 1.0, &media, &[], 0.0);
+        let std_off = compute_layout(LayoutMode::Standard, false, false, 640, 48, 1.0, &media, &[], 0.0);
+        let btn_on = std_on.style_btn_rect.expect("standard style btn on");
+        let btn_off = std_off.style_btn_rect.expect("standard style btn off");
+        assert_eq!(btn_on.left, btn_off.left);
+        assert_eq!(btn_on.right, btn_off.right);
+        assert_eq!(std_on.pill_rect.width(), std_off.pill_rect.width());
+
+        let opt_on = compute_layout(LayoutMode::OpticalFocus, false, true, 640, 48, 1.0, &media, &[], 0.0);
+        let opt_btn = opt_on.style_btn_rect.expect("optical focus exposes spectrum toggle");
+        assert!(opt_btn.left >= opt_on.spectrum_rect.right);
+
+        let cmp_on = compute_layout(LayoutMode::Compact, false, true, 640, 48, 1.0, &media, &[], 0.0);
+        let cmp_off = compute_layout(LayoutMode::Compact, false, false, 640, 48, 1.0, &media, &[], 0.0);
+        assert!(cmp_on.spectrum_rect.width() > 0.0);
+        assert_eq!(cmp_off.spectrum_rect.width(), 0.0);
+        assert!(
+            cmp_off.text_rect.unwrap().width() > cmp_on.text_rect.unwrap().width(),
+            "compact mode should reclaim spectrum width for text when spectrum is off"
+        );
     }
 }

@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime};
-use windows::core::{w, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
@@ -68,6 +68,8 @@ pub struct LyricQuery {
     pub candidate_index: usize,
 }
 
+const LYRICS_CACHE_VERSION: u8 = 2;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CachedLyrics {
     lines: Vec<LyricLine>,
@@ -75,6 +77,8 @@ struct CachedLyrics {
     artist: Option<String>,
     #[serde(default)]
     source_name: String,
+    #[serde(default)]
+    cache_version: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -218,13 +222,54 @@ fn is_netease_source(req: &LyricQuery) -> bool {
     id.contains("cloudmusic") || app.contains("cloudmusic") || req.source_app.contains("网易云")
 }
 
+fn merge_resolved_duration(
+    authoritative: Option<f64>,
+    metadata_dur: Option<f64>,
+    lyric_dur: Option<f64>,
+) -> Option<f64> {
+    authoritative
+        .filter(|&d| d > 1.0)
+        .or_else(|| metadata_dur.filter(|&d| d > 1.0))
+        .or_else(|| lyric_dur.filter(|&d| d > 1.0))
+}
+
 fn fetch_or_load_lyrics(req: &LyricQuery, queue_cache: &mut PlayingListCache) -> CachedLyrics {
-    // 1. Check LumenBar v4 disk cache unless manual reload/candidate switch requested
+    let (parsed_title, inferred_artist) = split_artist_title(&req.title, &req.artist);
+    let netease_queue_match = if is_netease_source(req) {
+        lookup_netease_playing_list_id(&parsed_title, &inferred_artist, req.duration_secs, queue_cache)
+    } else {
+        None
+    };
+    let authoritative_duration = if req.duration_secs > 1.0 {
+        Some(req.duration_secs)
+    } else {
+        netease_queue_match.and_then(|(_, d)| (d > 5.0).then_some(d))
+    };
+
+    // 1. Check LumenBar disk cache unless manual reload / candidate switch requested
     if !req.force_refresh && req.candidate_index == 0 {
         if let Some(path) = cache_path_for(&req.track_key) {
             if let Ok(raw) = fs::read_to_string(&path) {
-                if let Ok(cached) = serde_json::from_str::<CachedLyrics>(&raw) {
-                    if !cached.lines.is_empty() {
+                if let Ok(mut cached) = serde_json::from_str::<CachedLyrics>(&raw) {
+                    let stale_krc =
+                        cached.cache_version < LYRICS_CACHE_VERSION && cached.source_name.contains("KRC");
+                    if !stale_krc && !cached.lines.is_empty() {
+                        let mut changed = cached.cache_version < LYRICS_CACHE_VERSION;
+                        if let Some(auth_dur) = authoritative_duration {
+                            let mismatch = cached
+                                .duration_secs
+                                .is_none_or(|cd| (cd - auth_dur).abs() > 2.0);
+                            if mismatch {
+                                cached.duration_secs = Some(auth_dur);
+                                changed = true;
+                            }
+                        }
+                        cached.cache_version = LYRICS_CACHE_VERSION;
+                        if changed {
+                            if let Ok(json) = serde_json::to_string(&cached) {
+                                let _ = fs::write(&path, json);
+                            }
+                        }
                         return cached;
                     }
                 }
@@ -232,12 +277,7 @@ fn fetch_or_load_lyrics(req: &LyricQuery, queue_cache: &mut PlayingListCache) ->
         }
     }
 
-    let (parsed_title, inferred_artist) = split_artist_title(&req.title, &req.artist);
-    let mut resolved_duration = if req.duration_secs > 1.0 {
-        Some(req.duration_secs)
-    } else {
-        None
-    };
+    let mut metadata_duration: Option<f64> = None;
     let mut resolved_artist = if !inferred_artist.is_empty() {
         Some(inferred_artist.clone())
     } else {
@@ -259,8 +299,8 @@ fn fetch_or_load_lyrics(req: &LyricQuery, queue_cache: &mut PlayingListCache) ->
                 if let Some((kg_hash, kg_singer, kg_dur)) =
                     search_kugou_metadata(&parsed_title, &inferred_artist)
                 {
-                    if kg_dur > 5.0 && resolved_duration.is_none() {
-                        resolved_duration = Some(kg_dur);
+                    if kg_dur > 5.0 {
+                        metadata_duration = Some(kg_dur);
                     }
                     if !kg_singer.is_empty() && resolved_artist.is_none() {
                         resolved_artist = Some(kg_singer);
@@ -274,7 +314,9 @@ fn fetch_or_load_lyrics(req: &LyricQuery, queue_cache: &mut PlayingListCache) ->
                     }
                     if result.lines.is_empty() {
                         let effective_artist = resolved_artist.as_deref().unwrap_or(&inferred_artist);
-                        let effective_dur = resolved_duration.unwrap_or(req.duration_secs);
+                        let effective_dur = authoritative_duration
+                            .or(metadata_duration)
+                            .unwrap_or(req.duration_secs);
                         let kg_online = fetch_kugou_lyrics_online(
                             &parsed_title,
                             effective_artist,
@@ -289,19 +331,11 @@ fn fetch_or_load_lyrics(req: &LyricQuery, queue_cache: &mut PlayingListCache) ->
                 }
             }
         } else if is_netease_source(req) {
-            if let Some((exact_id, exact_dur)) = lookup_netease_playing_list_id(
-                &parsed_title,
-                &inferred_artist,
-                req.duration_secs,
-                queue_cache,
-            ) {
-                if exact_dur > 5.0 && resolved_duration.is_none() {
-                    resolved_duration = Some(exact_dur);
-                }
+            if let Some((exact_id, exact_dur)) = netease_queue_match {
                 let lines = fetch_netease_lyric_by_id(exact_id);
                 if !lines.is_empty() {
                     result.lines = lines;
-                    result.duration_secs = resolved_duration;
+                    result.duration_secs = authoritative_duration.or((exact_dur > 5.0).then_some(exact_dur));
                     result.artist = resolved_artist.clone();
                     result.source_name = "网易云本地/精准匹配".to_string();
                 }
@@ -312,7 +346,9 @@ fn fetch_or_load_lyrics(req: &LyricQuery, queue_cache: &mut PlayingListCache) ->
     // 3. Universal multi-provider online API lookup & candidate rotation
     if result.lines.is_empty() {
         let effective_artist = resolved_artist.as_deref().unwrap_or(&inferred_artist);
-        let effective_dur = resolved_duration.unwrap_or(req.duration_secs);
+        let effective_dur = authoritative_duration
+            .or(metadata_duration)
+            .unwrap_or(req.duration_secs);
         result = fetch_universal_online_lyrics(
             &parsed_title,
             effective_artist,
@@ -322,12 +358,12 @@ fn fetch_or_load_lyrics(req: &LyricQuery, queue_cache: &mut PlayingListCache) ->
         );
     }
 
-    if result.duration_secs.is_none() {
-        result.duration_secs = resolved_duration;
-    }
+    result.duration_secs =
+        merge_resolved_duration(authoritative_duration, metadata_duration, result.duration_secs);
     if result.artist.is_none() {
         result.artist = resolved_artist;
     }
+    result.cache_version = LYRICS_CACHE_VERSION;
 
     if !result.lines.is_empty() {
         if let Some(path) = cache_path_for(&req.track_key) {
@@ -610,14 +646,9 @@ pub fn parse_krc(text: &str) -> (Vec<LyricLine>, Option<f64>, Option<String>) {
 
     let total_offset_ms = offset_ms + manual_offset_ms;
     let mut lines = Vec::with_capacity(timed_rows.len());
-    let mut max_end_secs = 0.0f64;
 
-    for (idx, (start_ms, dur_ms, raw_body)) in timed_rows.into_iter().enumerate() {
+    for (idx, (start_ms, _dur_ms, raw_body)) in timed_rows.into_iter().enumerate() {
         let time_secs = ((start_ms + total_offset_ms).max(0) as f64) / 1000.0;
-        let end_secs = ((start_ms + dur_ms + total_offset_ms).max(0) as f64) / 1000.0;
-        if end_secs > max_end_secs {
-            max_end_secs = end_secs;
-        }
         let (clean_text, words) = parse_krc_words_and_clean(&raw_body, time_secs);
         if clean_text.is_empty() {
             continue;
@@ -641,10 +672,10 @@ pub fn parse_krc(text: &str) -> (Vec<LyricLine>, Option<f64>, Option<String>) {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    // Only trust an explicit [total:...] header; never infer song duration from the
+    // last credit/lyric timestamp, which causes short/instrumental tracks to finish early.
     let duration_secs = if total_ms > 5000 {
         Some(total_ms as f64 / 1000.0)
-    } else if max_end_secs > 15.0 {
-        Some(max_end_secs + 4.0)
     } else {
         None
     };
@@ -831,6 +862,7 @@ fn find_kugou_local_krc(
                             duration_secs,
                             artist: header_ar,
                             source_name: "酷狗本地 KRC".to_string(),
+                            cache_version: LYRICS_CACHE_VERSION,
                         });
                     }
                 }
@@ -879,6 +911,7 @@ fn try_parse_krc_file(path: &Path, fallback_artist: Option<String>) -> Option<Ca
         duration_secs,
         artist: header_artist.or(fallback_artist),
         source_name: "酷狗本地 KRC".to_string(),
+        cache_version: LYRICS_CACHE_VERSION,
     })
 }
 
@@ -1023,6 +1056,10 @@ fn fetch_kugou_lyrics_online(
         return CachedLyrics::default();
     }
     let top = &cands[candidate_pick.min(cands.len() - 1)];
+    let cand_dur = top["duration"]
+        .as_f64()
+        .filter(|&ms| ms > 5000.0)
+        .map(|ms| ms / 1000.0);
     let id = top["id"].as_str().unwrap_or("");
     let accesskey = top["accesskey"].as_str().unwrap_or("");
     if id.is_empty() || accesskey.is_empty() {
@@ -1061,9 +1098,10 @@ fn fetch_kugou_lyrics_online(
     let (lines, dur, ar) = parse_krc(&krc_text);
     CachedLyrics {
         lines,
-        duration_secs: dur,
+        duration_secs: dur.or(cand_dur),
         artist: ar,
         source_name: "酷狗在线 KRC".to_string(),
+        cache_version: LYRICS_CACHE_VERSION,
     }
 }
 
@@ -1397,6 +1435,7 @@ fn fetch_netease_lyrics_online(
                     duration_secs: (dur_s > 5.0).then_some(dur_s),
                     artist: ar.clone(),
                     source_name: "网易云在线".to_string(),
+                    cache_version: LYRICS_CACHE_VERSION,
                 };
             }
         }
@@ -1563,7 +1602,7 @@ fn fetch_lrcapi_lyrics(title: &str, artist: &str) -> CachedLyrics {
         true,
         "GET",
         &path,
-        "User-Agent: LumenBar/0.2.0\r\n",
+        concat!("User-Agent: LumenBar/", env!("CARGO_PKG_VERSION"), "\r\n"),
         None,
         2500,
     ) else {
@@ -1587,6 +1626,7 @@ fn fetch_lrcapi_lyrics(title: &str, artist: &str) -> CachedLyrics {
         duration_secs: None,
         artist: (!artist.trim().is_empty()).then(|| artist.trim().to_string()),
         source_name: "LrcApi".to_string(),
+        cache_version: LYRICS_CACHE_VERSION,
     }
 }
 
@@ -1637,6 +1677,7 @@ fn fetch_lrclib_lyrics(title: &str, artist: &str, duration_secs: f64) -> CachedL
                     duration_secs: (dur > 5.0).then_some(dur),
                     artist: ar,
                     source_name: "LRCLIB".to_string(),
+                    cache_version: LYRICS_CACHE_VERSION,
                 };
             }
         }
@@ -1839,8 +1880,12 @@ fn winhttp_request_timeout(
     timeout_ms: i32,
 ) -> Option<String> {
     unsafe {
+        let ua_w: Vec<u16> = concat!("LumenBar/", env!("CARGO_PKG_VERSION"))
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let session = WinHttpOpen(
-            w!("LumenBar/0.2.0"),
+            PCWSTR(ua_w.as_ptr()),
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -2127,5 +2172,33 @@ mod tests {
             format_single_line_lyric("Same", Some("Same"), true),
             "Same"
         );
+    }
+
+    #[test]
+    fn parse_krc_without_total_header_does_not_fabricate_duration_from_credits() {
+        let raw_krc = "[ar:HOYO-MiX]\n\
+            [0,4500]<0,4500,0>八十世界环月旅 - HOYO-MiX\n\
+            [4560,2900]<0,2900,0>作曲 Composer：李洋\n\
+            [7510,3000]<0,3000,0>编曲 Arranger：李洋\n\
+            [10550,3800]<0,3800,0>混音师 Mixing Engineer：李洋\n\
+            [14390,4000]<0,4000,0>母带制作 Mastering Engineer：黄巍\n\
+            [18450,2100]<0,2100,0>出品 Produced by：HOYO-MiX\n";
+        let (lines, duration_secs, artist) = parse_krc(raw_krc);
+        assert_eq!(lines.len(), 6);
+        assert_eq!(artist.as_deref(), Some("HOYO-MiX"));
+        assert_eq!(duration_secs, None);
+    }
+
+    #[test]
+    fn authoritative_duration_overrides_guessed_lyric_duration() {
+        assert_eq!(
+            merge_resolved_duration(Some(94.1), None, Some(24.641)),
+            Some(94.1)
+        );
+        assert_eq!(
+            merge_resolved_duration(None, Some(112.0), Some(24.641)),
+            Some(112.0)
+        );
+        assert_eq!(merge_resolved_duration(None, None, Some(180.0)), Some(180.0));
     }
 }

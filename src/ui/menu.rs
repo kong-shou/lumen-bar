@@ -19,7 +19,9 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 pub enum MenuHit {
     Mode(LayoutMode),
     Style(OpticalStyle),
+    ToggleSpectrum,
     ToggleMirror,
+    ToggleWindowPulse,
     SensitivityDelta(i32),
     SensitivityReset,
     Theme(ColorTheme),
@@ -36,6 +38,7 @@ pub enum MenuHit {
     Dock(DockAlignment),
     CycleMonitor,
     CycleLanguage,
+    ToggleHideFullscreen,
     ToggleDrawer,
     ResetOffset,
     ToggleAutoStart,
@@ -152,33 +155,40 @@ pub fn compute_menu_layout(dpi_scale: f32, lang: ResolvedLang) -> MenuLayout {
     }
     y += row_h * 2.0 + 4.0 * s + 5.0 * s;
 
-    // Row: [镜面倒影] [灵敏度 label] [-][1.0x][+]
-    let mirror_w = 94.0 * s;
-    chips.push(MenuChip {
-        rect: RectF::new(inner_x0, y, inner_x0 + mirror_w, y + compact_h),
-        label: tr(lang, "镜面倒影", "Reflection"),
-        hit: MenuHit::ToggleMirror,
-    });
-    let sens_btns_w = 32.0 * s * 2.0 + 44.0 * s + small_gap * 2.0;
-    let sens_bx0 = inner_x1 - sens_btns_w;
-    let sensitivity_label_rect = RectF::new(
-        inner_x0 + mirror_w + 6.0 * s,
-        y,
-        sens_bx0 - 4.0 * s,
-        y + compact_h,
-    );
-    let mut sx = sens_bx0;
-    for (label, bw, hit) in [
-        ("-", 32.0 * s, MenuHit::SensitivityDelta(-15)),
-        ("1.0x", 44.0 * s, MenuHit::SensitivityReset),
-        ("+", 32.0 * s, MenuHit::SensitivityDelta(15)),
-    ] {
+    // Row 1: [频谱开关] [镜面倒影] [窗口闪动]
+    for (i, (label, hit)) in [
+        (tr(lang, "频谱开关", "Spectrum"), MenuHit::ToggleSpectrum),
+        (tr(lang, "镜面倒影", "Reflection"), MenuHit::ToggleMirror),
+        (tr(lang, "窗口闪动", "Beat Pulse"), MenuHit::ToggleWindowPulse),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x0 = inner_x0 + i as f32 * (col3_w + gap);
         chips.push(MenuChip {
-            rect: RectF::new(sx, y, sx + bw, y + compact_h),
+            rect: RectF::new(x0, y, x0 + col3_w, y + compact_h),
             label,
             hit,
         });
-        sx += bw + small_gap;
+    }
+    y += compact_h + 4.0 * s;
+
+    // Row 2: [灵敏度 label] [-][1.0x][+]
+    let sensitivity_label_rect = RectF::new(inner_x0, y, bx0 - 6.0 * s, y + compact_h);
+    for (i, (label, hit)) in [
+        ("-", MenuHit::SensitivityDelta(-15)),
+        ("1.0x", MenuHit::SensitivityReset),
+        ("+", MenuHit::SensitivityDelta(15)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x0 = bx0 + i as f32 * (small_btn_w + small_gap);
+        chips.push(MenuChip {
+            rect: RectF::new(x0, y, x0 + small_btn_w, y + compact_h),
+            label,
+            hit,
+        });
     }
     y += compact_h + 7.0 * s;
 
@@ -347,6 +357,13 @@ pub fn compute_menu_layout(dpi_scale: f32, lang: ResolvedLang) -> MenuLayout {
             hit,
         });
     }
+    y += row_h + 4.0 * s;
+
+    chips.push(MenuChip {
+        rect: RectF::new(inner_x0, y, inner_x1, y + row_h),
+        label: tr(lang, "全屏 / 游戏免打扰", "Hide in Fullscreen / Games"),
+        hit: MenuHit::ToggleHideFullscreen,
+    });
     y += row_h + 7.0 * s;
 
     // Divider 1
@@ -525,7 +542,7 @@ mod tests {
         for lang in [ResolvedLang::Zh, ResolvedLang::En] {
             let layout = compute_menu_layout(1.0, lang);
             assert!(layout.width > 280.0 && layout.height < 640.0);
-            assert_eq!(layout.chips.len(), 41);
+            assert_eq!(layout.chips.len(), 44);
 
             for (i, a) in layout.chips.iter().enumerate() {
                 assert!(

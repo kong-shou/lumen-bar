@@ -31,7 +31,7 @@ LumenBar is a native Windows desktop tool built purely in **Rust** with **Win32,
   - **Compact**: Minimal footprint that reuses the title slot when inline lyrics are enabled.
 - **6 Optical Spectrum Styles, Detail Controls & Border Progress**
   - Styles: **PrismBars**, **AuroraWave**, **OpticalFilaments**, **StardustMatrix**, **LiquidGlassWave**, and **PulseLine**.
-  - Includes **Gain/Sensitivity (`0.50x ~ 1.80x`)**, toggleable **Glass Reflection**, standby breathing shimmer, and an optical **border progress beam** tracing clockwise along the rounded strip perimeter.
+  - Includes **Gain/Sensitivity (`0.50x ~ 1.80x`)**, toggleable **Glass Reflection** and **Border Pulse** (beat-reactive window/halo/art pulsing), standby breathing shimmer, and an optical **border progress beam** tracing clockwise along the rounded strip perimeter.
 - **Custom Background Layer**
   - Includes a built-in adapted panoramic wallpaper (`assets/default-bg.jpg`), or lets you disable it or choose any local PNG/JPG/BMP/WebP image with adjustable opacity (`20% ~ 95%`).
 - **Seamless Audio Hot-Swap & Per-App Source Drawer**
@@ -76,8 +76,10 @@ cargo build --release --locked
 | Target / Gesture | Action | Behavior |
 | --- | --- | --- |
 | Album Art / Mode Button | Left Click | Cycle layout mode (`Standard` → `Optical` → `Compact`) |
-| Spectrum / Style Button | Left Click / Scroll | Cycle 6 optical spectrum styles |
+| Spectrum Toggle Button (3-bar icon) | Left Click | Show / hide optical spectrum visuals (slashed icon when off) |
+| Spectrum Canvas | Left Click / Scroll | Cycle 6 optical spectrum styles (when spectrum is enabled) |
 | Media Buttons | Left Click | Previous / Play-Pause / Next via SMTC |
+| Playback Info (Art / Track / Controls) | Mouse Wheel | Switch active SMTC media app (e.g., NetEase / Kugou / Chrome) |
 | Drawer Button / Tray Icon | Left Click | Toggle inline audio source drawer |
 | Audio Source Pill | Left Click / Drag / Scroll | Toggle mute / Slide volume directly / Fine adjust (`±5%`) |
 | Theme Dot | Left Click | Select color theme |

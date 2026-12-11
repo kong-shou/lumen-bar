@@ -49,9 +49,35 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
           "$hash  lumen-bar-windows-x64.zip" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii -NoNewline
 
+      - name: Extract release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v', 'V')
+          $lines = Get-Content "CHANGELOG.md" -Encoding UTF8
+          $capturing = $false
+          $notes = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $lines) {
+            if ($line -match ("^## \[" + [regex]::Escape($ver) + "\]")) {
+              $capturing = $true
+              continue
+            }
+            if ($capturing) {
+              if ($line -match "^## \[") { break }
+              $notes.Add($line)
+            }
+          }
+          while ($notes.Count -gt 0 -and [string]::IsNullOrWhiteSpace($notes[0])) { $notes.RemoveAt(0) }
+          while ($notes.Count -gt 0 -and [string]::IsNullOrWhiteSpace($notes[$notes.Count - 1])) { $notes.RemoveAt($notes.Count - 1) }
+          $body = if ($notes.Count -gt 0) { $notes -join "`n" } else { "Release $tag" }
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/release-notes.md"), $body + "`n", [System.Text.UTF8Encoding]::new($false))
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: LumenBar ${{ github.ref_name }}
+          body_path: dist/release-notes.md
           files: |
             dist/lumen-bar-windows-x64.zip
             dist/lumen-bar-windows-x64.zip.sha256

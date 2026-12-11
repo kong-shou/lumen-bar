@@ -1,6 +1,6 @@
 [package]
 name = "lumen-bar"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Ultra-lightweight Windows 11 taskbar optical audio spectrum & media strip"
 repository = "https://github.com/kong-shou/lumen-bar"

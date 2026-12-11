@@ -38,6 +38,7 @@ pub struct UiaProgressReading {
     pub pos_secs: f64,
     pub duration_secs: Option<f64>,
     pub is_exact_float: bool,
+    pub duration_from_player: bool,
     pub sampled_at: Instant,
 }
 
@@ -96,7 +97,7 @@ impl UiaProgressTracker {
                     let (hwnd_opt, is_foreground) =
                         find_player_window(&tgt.source_id, &tgt.source_app);
                     if let Some(hwnd) = hwnd_opt {
-                        if let Some((pos_secs, duration_secs, is_exact_float)) =
+                        if let Some((pos_secs, duration_secs, is_exact_float, duration_from_player)) =
                             probe_window_progress(auto, hwnd, tgt.known_duration_secs)
                         {
                             *reading_bg.lock() = Some(UiaProgressReading {
@@ -104,6 +105,7 @@ impl UiaProgressTracker {
                                 pos_secs,
                                 duration_secs,
                                 is_exact_float,
+                                duration_from_player,
                                 sampled_at: Instant::now(),
                             });
                         }
@@ -239,7 +241,7 @@ unsafe fn probe_window_progress(
     auto: &IUIAutomation,
     hwnd: HWND,
     known_duration_secs: f64,
-) -> Option<(f64, Option<f64>, bool)> {
+) -> Option<(f64, Option<f64>, bool, bool)> {
     let mut win_rect = RECT::default();
     GetWindowRect(hwnd, &mut win_rect).ok()?;
     let root = auto.ElementFromHandle(hwnd).ok()?;
@@ -375,7 +377,7 @@ pub fn extract_uia_progress(
     win_top: i32,
     win_bottom: i32,
     known_duration_secs: f64,
-) -> Option<(f64, Option<f64>, bool)> {
+) -> Option<(f64, Option<f64>, bool, bool)> {
     let win_h = (win_bottom - win_top).max(200) as f32;
     let bottom_band_top = win_bottom - (win_h * 0.30).round() as i32;
 
@@ -401,7 +403,7 @@ pub fn extract_uia_progress(
         }
     }
     if let Some((_, pos, dur)) = best_combined {
-        return Some((pos, Some(dur), false));
+        return Some((pos, Some(dur), false, true));
     }
 
     // 2. Separate "mm:ss" text controls inside the bottom 30% player bar
@@ -443,14 +445,14 @@ pub fn extract_uia_progress(
         }
     }
     if let Some((_, pos, dur)) = best_pair {
-        return Some((pos, Some(dur), false));
+        return Some((pos, Some(dur), false, true));
     }
 
     // Single elapsed timestamp in bottom bar when track duration is already known
     if known_duration_secs > 10.0 && bottom_times.len() == 1 {
         let secs = bottom_times[0].2;
         if secs <= known_duration_secs + 2.0 {
-            return Some((secs.min(known_duration_secs), Some(known_duration_secs), false));
+            return Some((secs.min(known_duration_secs), Some(known_duration_secs), false, false));
         }
     }
 
@@ -506,7 +508,7 @@ pub fn extract_uia_progress(
         }
     }
     if let Some((_, pos, dur)) = best_slider {
-        return Some((pos, dur, true));
+        return Some((pos, dur, true, false));
     }
 
     None
@@ -548,7 +550,7 @@ mod tests {
         ];
         assert_eq!(
             extract_uia_progress(&combined, 0, 800, 220.0),
-            Some((75.0, Some(220.0), false))
+            Some((75.0, Some(220.0), false, true))
         );
 
         let split = vec![
@@ -576,7 +578,7 @@ mod tests {
         ];
         assert_eq!(
             extract_uia_progress(&split, 0, 800, 220.0),
-            Some((102.0, Some(220.0), false))
+            Some((102.0, Some(220.0), false, true))
         );
     }
 
@@ -612,5 +614,6 @@ mod tests {
         assert!((res.0 - 100.0).abs() < 0.01);
         assert_eq!(res.1, Some(200.0));
         assert!(res.2);
+        assert!(!res.3);
     }
 }

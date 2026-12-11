@@ -1,6 +1,7 @@
 use crate::audio::IconBitmap;
-use crate::media::{extract_optical_palette, MediaCommand, SmtcSnapshot};
+use crate::media::{extract_optical_palette, MediaCommand, OpticalPalette, SmtcSnapshot};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -52,11 +53,21 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
             let mut last_track_key = String::new();
             let mut track_revision = 0u64;
             let mut cached_thumb: Option<Arc<IconBitmap>> = None;
+            let mut cached_thumb_hash: u64 = 0;
+            let mut prev_track_thumb_hash: u64 = 0;
+            let mut cached_pal_dark: Option<OpticalPalette> = None;
+            let mut cached_pal_light: Option<OpticalPalette> = None;
+            let mut track_changed_at = Instant::now();
+            let mut last_thumb_check = Instant::now() - Duration::from_secs(10);
             let mut last_raw_pos_ticks: i64 = -1;
             let mut last_raw_updated_ticks: i64 = -1;
             let mut anchor_pos_secs: f64 = 0.0;
             let mut anchor_instant = Instant::now();
             let mut was_playing = false;
+            let mut pinned_session_key: Option<String> = None;
+            let mut session_order: Vec<String> = Vec::new();
+            let mut session_switch_seq: u64 = 0;
+            let mut pending_cmd: Option<MediaCommand> = None;
 
             loop {
                 if manager.is_none() {
@@ -68,24 +79,85 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                     }
                 }
 
-                // Process media control commands if any
+                // Process media control / session-switch commands first
+                let mut queued_cmds = Vec::new();
+                if let Some(c) = pending_cmd.take() {
+                    queued_cmds.push(c);
+                }
                 while let Ok(cmd) = rx.try_recv() {
+                    queued_cmds.push(cmd);
+                }
+                for cmd in queued_cmds {
                     if let Some(mgr) = &manager {
-                        if let Some(session) = pick_best_session(mgr) {
-                            match cmd {
-                                MediaCommand::PlayPause => {
-                                    if let Ok(op) = session.TryTogglePlayPauseAsync() {
-                                        let _ = op.get();
-                                    }
+                        let sessions = collect_ordered_sessions(mgr, &mut session_order);
+                        match cmd {
+                            MediaCommand::SwitchSession(delta) => {
+                                let cur_key = pinned_session_key.clone().or_else(|| {
+                                    pick_active_session(mgr, &sessions, &mut pinned_session_key)
+                                        .map(|(_, k, _)| k)
+                                });
+                                let titled_keys: Vec<String> = sessions
+                                    .iter()
+                                    .filter(|(_, s)| {
+                                        s.TryGetMediaPropertiesAsync()
+                                            .ok()
+                                            .and_then(|op| op.get().ok())
+                                            .map(|p| {
+                                                !p.Title()
+                                                    .map(|t| t.to_string_lossy())
+                                                    .unwrap_or_default()
+                                                    .trim()
+                                                    .is_empty()
+                                            })
+                                            .unwrap_or(true)
+                                    })
+                                    .map(|(k, _)| k.clone())
+                                    .collect();
+                                let cand_keys: Vec<String> = if titled_keys.len() >= 2 {
+                                    titled_keys
+                                } else {
+                                    sessions.iter().map(|(k, _)| k.clone()).collect()
+                                };
+                                if let Some(next_idx) =
+                                    step_session_index(&cand_keys, cur_key.as_deref(), delta)
+                                {
+                                    pinned_session_key = Some(cand_keys[next_idx].clone());
+                                    session_switch_seq = session_switch_seq.saturating_add(1);
+                                    last_track_key.clear();
+                                    cached_thumb = None;
+                                    cached_thumb_hash = 0;
+                                    prev_track_thumb_hash = 0;
+                                    cached_pal_dark = None;
+                                    cached_pal_light = None;
+                                    last_raw_pos_ticks = -1;
+                                    last_raw_updated_ticks = -1;
+                                    anchor_pos_secs = 0.0;
+                                    was_playing = false;
                                 }
-                                MediaCommand::Next => {
-                                    if let Ok(op) = session.TrySkipNextAsync() {
-                                        let _ = op.get();
-                                    }
-                                }
-                                MediaCommand::Previous => {
-                                    if let Ok(op) = session.TrySkipPreviousAsync() {
-                                        let _ = op.get();
+                            }
+                            MediaCommand::PlayPause
+                            | MediaCommand::Next
+                            | MediaCommand::Previous => {
+                                if let Some((_, _, session)) =
+                                    pick_active_session(mgr, &sessions, &mut pinned_session_key)
+                                {
+                                    match cmd {
+                                        MediaCommand::PlayPause => {
+                                            if let Ok(op) = session.TryTogglePlayPauseAsync() {
+                                                let _ = op.get();
+                                            }
+                                        }
+                                        MediaCommand::Next => {
+                                            if let Ok(op) = session.TrySkipNextAsync() {
+                                                let _ = op.get();
+                                            }
+                                        }
+                                        MediaCommand::Previous => {
+                                            if let Ok(op) = session.TrySkipPreviousAsync() {
+                                                let _ = op.get();
+                                            }
+                                        }
+                                        MediaCommand::SwitchSession(_) => {}
                                     }
                                 }
                             }
@@ -93,9 +165,16 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                     }
                 }
 
-                let mut next_snap = SmtcSnapshot::default();
+                let mut next_snap = SmtcSnapshot {
+                    session_switch_seq,
+                    ..Default::default()
+                };
                 if let Some(mgr) = &manager {
-                    if let Some(session) = pick_best_session(mgr) {
+                    let sessions = collect_ordered_sessions(mgr, &mut session_order);
+                    next_snap.session_count = sessions.len();
+                    if let Some((active_idx, active_key, session)) =
+                        pick_active_session(mgr, &sessions, &mut pinned_session_key)
+                    {
                         let source_id = session
                             .SourceAppUserModelId()
                             .map(|s| s.to_string_lossy())
@@ -133,16 +212,60 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                                     .unwrap_or_default();
 
                                 if !title.trim().is_empty() {
-                                    let track_key = format!("{source_id}||{title}||{artist}");
+                                    let now = Instant::now();
+                                    let track_key = format!("{active_key}||{title}||{artist}");
                                     let track_changed = track_key != last_track_key;
                                     if track_changed {
                                         last_track_key = track_key;
                                         track_revision = track_revision.saturating_add(1);
-                                        cached_thumb = props
+                                        prev_track_thumb_hash = cached_thumb_hash;
+                                        track_changed_at = now;
+                                    }
+
+                                    let matches_prev_track = prev_track_thumb_hash != 0
+                                        && prev_track_thumb_hash == cached_thumb_hash;
+                                    let thumb_interval = thumbnail_poll_interval(
+                                        now.saturating_duration_since(track_changed_at),
+                                        cached_thumb.is_some(),
+                                        matches_prev_track,
+                                    );
+                                    if track_changed || last_thumb_check.elapsed() >= thumb_interval {
+                                        last_thumb_check = now;
+                                        let thumb_bytes = props
                                             .Thumbnail()
                                             .ok()
-                                            .and_then(|tref| decode_thumbnail(wic.as_ref(), &tref))
-                                            .map(Arc::new);
+                                            .and_then(|tref| read_thumbnail_bytes(&tref));
+                                        if let Some(bytes) = thumb_bytes {
+                                            let h = hash_bytes_fnv1a(&bytes);
+                                            if h != cached_thumb_hash || cached_thumb.is_none() {
+                                                if let Some(bmp) =
+                                                    decode_thumbnail_bytes(wic.as_ref(), &bytes)
+                                                {
+                                                    cached_pal_dark = extract_optical_palette(
+                                                        &bmp.pixels,
+                                                        bmp.width,
+                                                        bmp.height,
+                                                        false,
+                                                    );
+                                                    cached_pal_light = extract_optical_palette(
+                                                        &bmp.pixels,
+                                                        bmp.width,
+                                                        bmp.height,
+                                                        true,
+                                                    );
+                                                    cached_thumb = Some(Arc::new(bmp));
+                                                    cached_thumb_hash = h;
+                                                    if h != prev_track_thumb_hash {
+                                                        prev_track_thumb_hash = 0;
+                                                    }
+                                                }
+                                            }
+                                        } else if track_changed {
+                                            cached_thumb = None;
+                                            cached_thumb_hash = 0;
+                                            cached_pal_dark = None;
+                                            cached_pal_light = None;
+                                        }
                                     }
 
                                     let (duration_secs, raw_pos_secs, raw_pos_ticks, raw_upd_ticks) =
@@ -167,7 +290,6 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                                             })
                                             .unwrap_or((0.0, 0.0, 0, 0));
 
-                                    let now = Instant::now();
                                     let tl_changed = raw_pos_ticks != last_raw_pos_ticks
                                         || raw_upd_ticks != last_raw_updated_ticks;
                                     let has_smtc_timeline = duration_secs > 1.0
@@ -219,25 +341,7 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                                     }
                                     was_playing = is_playing;
 
-                                    let (pal_dark, pal_light) = if let Some(bmp) = &cached_thumb {
-                                        (
-                                            extract_optical_palette(
-                                                &bmp.pixels,
-                                                bmp.width,
-                                                bmp.height,
-                                                false,
-                                            ),
-                                            extract_optical_palette(
-                                                &bmp.pixels,
-                                                bmp.width,
-                                                bmp.height,
-                                                true,
-                                            ),
-                                        )
-                                    } else {
-                                        (None, None)
-                                    };
-
+                                    let (pal_dark, pal_light) = (cached_pal_dark, cached_pal_light);
                                     next_snap = SmtcSnapshot {
                                         active: true,
                                         is_playing,
@@ -255,13 +359,22 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                                         thumbnail: cached_thumb.clone(),
                                         album_palette_dark: pal_dark,
                                         album_palette_light: pal_light,
+                                        session_index: active_idx + 1,
+                                        session_count: sessions.len(),
+                                        session_switch_seq,
                                     };
+                                } else if pinned_session_key.as_deref() == Some(active_key.as_str()) {
+                                    pinned_session_key = None;
                                 }
                             }
                         }
                     } else {
                         last_track_key.clear();
                         cached_thumb = None;
+                        cached_thumb_hash = 0;
+                        prev_track_thumb_hash = 0;
+                        cached_pal_dark = None;
+                        cached_pal_light = None;
                         last_raw_pos_ticks = -1;
                         last_raw_updated_ticks = -1;
                         anchor_pos_secs = 0.0;
@@ -270,7 +383,13 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
                 }
 
                 *shared_bg.lock() = next_snap;
-                thread::sleep(Duration::from_millis(100));
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(cmd) => {
+                        pending_cmd = Some(cmd);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         })
         .ok();
@@ -278,25 +397,111 @@ pub fn spawn_smtc_thread() -> (SharedSmtc, Sender<MediaCommand>) {
     (shared, tx)
 }
 
-fn pick_best_session(
+fn sync_session_order(order: &mut Vec<String>, active_keys: &[String]) {
+    order.retain(|k| active_keys.iter().any(|a| a == k));
+    for k in active_keys {
+        if !order.iter().any(|existing| existing == k) {
+            order.push(k.clone());
+        }
+    }
+}
+
+fn step_session_index(keys: &[String], current_key: Option<&str>, delta: i32) -> Option<usize> {
+    if keys.len() < 2 {
+        return None;
+    }
+    let cur = current_key
+        .and_then(|ck| keys.iter().position(|k| k == ck))
+        .unwrap_or(0) as isize;
+    let step = if delta >= 0 { 1isize } else { -1isize };
+    let len = keys.len() as isize;
+    Some((cur + step).rem_euclid(len) as usize)
+}
+
+unsafe fn collect_ordered_sessions(
     mgr: &GlobalSystemMediaTransportControlsSessionManager,
-) -> Option<GlobalSystemMediaTransportControlsSession> {
+    session_order: &mut Vec<String>,
+) -> Vec<(String, GlobalSystemMediaTransportControlsSession)> {
+    let mut raw: Vec<(String, GlobalSystemMediaTransportControlsSession)> = Vec::new();
+    let mut occ_counts: HashMap<String, usize> = HashMap::new();
+
     if let Ok(sessions) = mgr.GetSessions() {
         let count = sessions.Size().unwrap_or(0);
         for i in 0..count {
             if let Ok(s) = sessions.GetAt(i) {
-                if let Ok(info) = s.GetPlaybackInfo() {
-                    if let Ok(status) = info.PlaybackStatus() {
-                        if status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
-                        {
-                            return Some(s);
-                        }
-                    }
+                let aumid = s
+                    .SourceAppUserModelId()
+                    .map(|id| id.to_string_lossy())
+                    .unwrap_or_default();
+                if aumid.trim().is_empty() {
+                    continue;
+                }
+                let occ = occ_counts.entry(aumid.clone()).or_insert(0);
+                *occ += 1;
+                let key = format!("{aumid}#{}", *occ);
+                raw.push((key, s));
+            }
+        }
+    }
+
+    let active_keys: Vec<String> = raw.iter().map(|(k, _)| k.clone()).collect();
+    sync_session_order(session_order, &active_keys);
+
+    raw.sort_by_key(|(k, _)| {
+        session_order
+            .iter()
+            .position(|o| o == k)
+            .unwrap_or(usize::MAX)
+    });
+    raw
+}
+
+unsafe fn pick_active_session(
+    mgr: &GlobalSystemMediaTransportControlsSessionManager,
+    sessions: &[(String, GlobalSystemMediaTransportControlsSession)],
+    pinned_key: &mut Option<String>,
+) -> Option<(usize, String, GlobalSystemMediaTransportControlsSession)> {
+    if sessions.is_empty() {
+        *pinned_key = None;
+        return None;
+    }
+
+    if let Some(ref pk) = *pinned_key {
+        if let Some((idx, (k, s))) = sessions.iter().enumerate().find(|(_, (k, _))| k == pk) {
+            return Some((idx, k.clone(), s.clone()));
+        }
+        *pinned_key = None;
+    }
+
+    for (idx, (k, s)) in sessions.iter().enumerate() {
+        if let Ok(info) = s.GetPlaybackInfo() {
+            if let Ok(status) = info.PlaybackStatus() {
+                if status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing {
+                    return Some((idx, k.clone(), s.clone()));
                 }
             }
         }
     }
-    mgr.GetCurrentSession().ok()
+
+    if let Ok(cur) = mgr.GetCurrentSession() {
+        let cur_aumid = cur
+            .SourceAppUserModelId()
+            .map(|id| id.to_string_lossy())
+            .unwrap_or_default();
+        if !cur_aumid.is_empty() {
+            let prefix = format!("{cur_aumid}#");
+            if let Some((idx, (k, s))) = sessions
+                .iter()
+                .enumerate()
+                .find(|(_, (k, _))| k.starts_with(&prefix))
+            {
+                return Some((idx, k.clone(), s.clone()));
+            }
+        }
+    }
+
+    let (k, s) = &sessions[0];
+    Some((0, k.clone(), s.clone()))
 }
 
 pub fn friendly_aumid(aumid: &str) -> String {
@@ -350,11 +555,32 @@ pub fn friendly_aumid(aumid: &str) -> String {
     }
 }
 
-unsafe fn decode_thumbnail(
-    wic: Option<&IWICImagingFactory>,
+fn hash_bytes_fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn thumbnail_poll_interval(
+    since_track_change: Duration,
+    has_thumb: bool,
+    matches_prev_track: bool,
+) -> Duration {
+    if (!has_thumb || matches_prev_track) && since_track_change < Duration::from_secs(15) {
+        Duration::from_millis(250)
+    } else if since_track_change < Duration::from_secs(6) {
+        Duration::from_millis(600)
+    } else {
+        Duration::from_millis(2500)
+    }
+}
+
+unsafe fn read_thumbnail_bytes(
     tref: &windows::Storage::Streams::IRandomAccessStreamReference,
-) -> Option<IconBitmap> {
-    let wic = wic?;
+) -> Option<Vec<u8>> {
     let stream = tref.OpenReadAsync().ok()?.get().ok()?;
     let size = stream.Size().ok()? as u32;
     if size == 0 || size > 4 * 1024 * 1024 {
@@ -375,11 +601,22 @@ unsafe fn decode_thumbnail(
     let reader = DataReader::FromBuffer(&read_buf).ok()?;
     let mut bytes = vec![0u8; len];
     reader.ReadBytes(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+unsafe fn decode_thumbnail_bytes(
+    wic: Option<&IWICImagingFactory>,
+    bytes: &[u8],
+) -> Option<IconBitmap> {
+    let wic = wic?;
+    if bytes.is_empty() {
+        return None;
+    }
 
     // Feed raw encoded image bytes into an in-memory COM IStream for WIC decoding
     let com_stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).ok()?;
     let mut written = 0u32;
-    let hr = com_stream.Write(bytes.as_ptr() as *const _, len as u32, Some(&mut written));
+    let hr = com_stream.Write(bytes.as_ptr() as *const _, bytes.len() as u32, Some(&mut written));
     if hr.is_err() || written == 0 {
         return None;
     }
@@ -435,4 +672,70 @@ unsafe fn decode_thumbnail(
         height: target_size,
         pixels,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_session_order_preserves_existing_order_and_prunes_closed() {
+        let mut order = vec![
+            "cloudmusic.exe#1".to_string(),
+            "Chrome#1".to_string(),
+            "kugou.exe#1".to_string(),
+        ];
+        let active = vec![
+            "Edge#1".to_string(),
+            "kugou.exe#1".to_string(),
+            "cloudmusic.exe#1".to_string(),
+        ];
+        sync_session_order(&mut order, &active);
+        assert_eq!(
+            order,
+            vec!["cloudmusic.exe#1", "kugou.exe#1", "Edge#1"]
+        );
+    }
+
+    #[test]
+    fn step_session_index_wraps_forward_and_backward() {
+        let keys = vec![
+            "cloudmusic.exe#1".to_string(),
+            "Chrome#1".to_string(),
+            "kugou.exe#1".to_string(),
+        ];
+        assert_eq!(step_session_index(&keys, Some("cloudmusic.exe#1"), 1), Some(1));
+        assert_eq!(step_session_index(&keys, Some("kugou.exe#1"), 1), Some(0));
+        assert_eq!(step_session_index(&keys, Some("cloudmusic.exe#1"), -1), Some(2));
+        assert_eq!(step_session_index(&keys[..1], Some("cloudmusic.exe#1"), 1), None);
+    }
+
+    #[test]
+    fn thumbnail_hash_distinguishes_different_covers() {
+        let a = hash_bytes_fnv1a(b"cover_bytes_track_a");
+        let b = hash_bytes_fnv1a(b"cover_bytes_track_b");
+        assert_ne!(a, 0);
+        assert_ne!(a, b);
+        assert_eq!(a, hash_bytes_fnv1a(b"cover_bytes_track_a"));
+    }
+
+    #[test]
+    fn thumbnail_poll_interval_retries_quickly_when_cover_stale_or_missing() {
+        assert_eq!(
+            thumbnail_poll_interval(Duration::from_secs(1), false, false),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            thumbnail_poll_interval(Duration::from_secs(2), true, true),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            thumbnail_poll_interval(Duration::from_secs(3), true, false),
+            Duration::from_millis(600)
+        );
+        assert_eq!(
+            thumbnail_poll_interval(Duration::from_secs(20), true, false),
+            Duration::from_millis(2500)
+        );
+    }
 }

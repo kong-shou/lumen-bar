@@ -104,6 +104,9 @@ pub struct SmtcSnapshot {
     pub thumbnail: Option<Arc<IconBitmap>>,
     pub album_palette_dark: Option<OpticalPalette>,
     pub album_palette_light: Option<OpticalPalette>,
+    pub session_index: usize,
+    pub session_count: usize,
+    pub session_switch_seq: u64,
 }
 
 impl Default for SmtcSnapshot {
@@ -125,6 +128,9 @@ impl Default for SmtcSnapshot {
             thumbnail: None,
             album_palette_dark: None,
             album_palette_light: None,
+            session_index: 0,
+            session_count: 0,
+            session_switch_seq: 0,
         }
     }
 }
@@ -134,6 +140,7 @@ pub enum MediaCommand {
     PlayPause,
     Next,
     Previous,
+    SwitchSession(i32),
 }
 
 #[derive(Debug, Clone)]

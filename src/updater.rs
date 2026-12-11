@@ -59,7 +59,11 @@ impl UpdateChecker {
 }
 
 fn check_github_latest() -> UpdateStatus {
-    let headers = "User-Agent: LumenBar/0.2.0\r\nAccept: application/vnd.github+json\r\n";
+    let headers = concat!(
+        "User-Agent: LumenBar/",
+        env!("CARGO_PKG_VERSION"),
+        "\r\nAccept: application/vnd.github+json\r\n"
+    );
     let Some(json_str) = github_https_get("api.github.com", RELEASES_LATEST_PATH, headers, 4500)
     else {
         return UpdateStatus::Failed;
@@ -127,8 +131,12 @@ pub fn open_url_in_browser(url: &str) {
 
 fn github_https_get(host: &str, path: &str, headers: &str, timeout_ms: i32) -> Option<String> {
     unsafe {
+        let ua_w: Vec<u16> = concat!("LumenBar/", env!("CARGO_PKG_VERSION"))
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let session = WinHttpOpen(
-            w!("LumenBar/0.2.0"),
+            PCWSTR(ua_w.as_ptr()),
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
