@@ -1,11 +1,15 @@
-use crate::audio::{AudioSessionInfo, IconBitmap, SessionCommand, SharedSessions};
-use std::collections::HashMap;
+use crate::audio::{
+    AudioSessionInfo, IconBitmap, SessionCommand, SharedSessionPollMode, SharedSessions,
+    SESSION_POLL_DRAWER_OPEN, SESSION_POLL_FALLBACK_TITLES,
+};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::core::{Interface, PCWSTR};
+use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, S_OK};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -20,9 +24,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED,
 };
-use windows::Win32::System::ProcessStatus::K32GetModuleFileNameExW;
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -44,7 +47,10 @@ struct ActiveSessionHandle {
     icon: Option<Arc<IconBitmap>>,
 }
 
-pub fn spawn_sessions_thread(shared: SharedSessions) -> Sender<SessionCommand> {
+pub fn spawn_sessions_thread(
+    shared: SharedSessions,
+    poll_mode: SharedSessionPollMode,
+) -> Sender<SessionCommand> {
     let (tx, rx) = mpsc::channel::<SessionCommand>();
     thread::Builder::new()
         .name("lumen-audio-sessions".to_string())
@@ -52,6 +58,9 @@ pub fn spawn_sessions_thread(shared: SharedSessions) -> Sender<SessionCommand> {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let wic: Option<IWICImagingFactory> =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
+            let enumerator: Option<IMMDeviceEnumerator> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
+            let mut cached_manager: Option<(String, IAudioSessionManager2)> = None;
             let mut meta_cache: HashMap<u32, CachedSessionMeta> = HashMap::new();
             let mut active_handles: Vec<ActiveSessionHandle> = Vec::new();
             let mut first_seen: HashMap<u32, u64> = HashMap::new();
@@ -61,7 +70,7 @@ pub fn spawn_sessions_thread(shared: SharedSessions) -> Sender<SessionCommand> {
             let mut last_snapshot = Instant::now() - Duration::from_secs(5);
             let mut had_cmd = true;
             let mut window_titles: HashMap<u32, String> = HashMap::new();
-            let mut last_device_id = String::new();
+            let mut last_mode = poll_mode.load(Ordering::Relaxed);
 
             loop {
                 while let Ok(cmd) = rx.try_recv() {
@@ -69,20 +78,47 @@ pub fn spawn_sessions_thread(shared: SharedSessions) -> Sender<SessionCommand> {
                     had_cmd = true;
                 }
 
-                if last_enum.elapsed() >= Duration::from_millis(450) {
-                    if let Ok((dev_id, new_handles)) =
-                        enumerate_active_sessions(&mut meta_cache, wic.as_ref())
-                    {
-                        if dev_id != last_device_id {
-                            last_device_id = dev_id;
+                let mode = poll_mode.load(Ordering::Relaxed);
+                let mode_upgraded = mode != last_mode && mode > last_mode;
+                last_mode = mode;
+
+                let (enum_ms, snap_ms, wait_ms, want_titles) = match mode {
+                    SESSION_POLL_DRAWER_OPEN => (450u64, 110u64, 25u64, false),
+                    SESSION_POLL_FALLBACK_TITLES => (750u64, 260u64, 45u64, true),
+                    _ => (1500u64, 650u64, 90u64, false),
+                };
+
+                if mode_upgraded || last_enum.elapsed() >= Duration::from_millis(enum_ms) {
+                    if let Some(ref enum_obj) = enumerator {
+                        if let Ok(new_handles) = enumerate_active_sessions(
+                            enum_obj,
+                            &mut cached_manager,
+                            &mut meta_cache,
+                            wic.as_ref(),
+                        ) {
+                            active_handles = new_handles;
+                            if meta_cache.len() > 48 {
+                                let live: HashSet<u32> = active_handles.iter().map(|h| h.pid).collect();
+                                meta_cache.retain(|pid, _| live.contains(pid));
+                                first_seen.retain(|pid, _| live.contains(pid));
+                                last_audible.retain(|pid, _| live.contains(pid));
+                            }
+                        } else {
+                            cached_manager = None;
                         }
-                        active_handles = new_handles;
                     }
-                    window_titles = collect_window_titles();
+                    if want_titles && !active_handles.is_empty() {
+                        window_titles = collect_window_titles();
+                    } else if !want_titles && !window_titles.is_empty() {
+                        window_titles.clear();
+                    }
                     last_enum = Instant::now();
                 }
 
-                if had_cmd || last_snapshot.elapsed() >= Duration::from_millis(110) {
+                if had_cmd
+                    || mode_upgraded
+                    || last_snapshot.elapsed() >= Duration::from_millis(snap_ms)
+                {
                     let now = Instant::now();
                     let mut infos = Vec::with_capacity(active_handles.len());
                     for h in &active_handles {
@@ -117,7 +153,11 @@ pub fn spawn_sessions_thread(shared: SharedSessions) -> Sender<SessionCommand> {
                                 .get(&h.pid)
                                 .map(|t| now.saturating_duration_since(*t) < Duration::from_secs(4))
                                 .unwrap_or(false);
-                        let window_title = window_titles.get(&h.pid).cloned().unwrap_or_default();
+                        let window_title = if want_titles {
+                            window_titles.get(&h.pid).cloned().unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
 
                         infos.push(AudioSessionInfo {
                             pid: h.pid,
@@ -134,12 +174,12 @@ pub fn spawn_sessions_thread(shared: SharedSessions) -> Sender<SessionCommand> {
 
                     sort_sessions_stable(&mut infos);
 
-                    *shared.lock() = infos;
+                    *shared.lock() = Arc::new(infos);
                     last_snapshot = Instant::now();
                     had_cmd = false;
                 }
 
-                match rx.recv_timeout(Duration::from_millis(25)) {
+                match rx.recv_timeout(Duration::from_millis(wait_ms)) {
                     Ok(cmd) => {
                         apply_session_command(&active_handles, cmd);
                         while let Ok(more) = rx.try_recv() {
@@ -196,11 +236,11 @@ unsafe fn apply_session_command(handles: &[ActiveSessionHandle], cmd: SessionCom
 }
 
 unsafe fn enumerate_active_sessions(
+    enumerator: &IMMDeviceEnumerator,
+    cached_manager: &mut Option<(String, IAudioSessionManager2)>,
     meta_cache: &mut HashMap<u32, CachedSessionMeta>,
     wic: Option<&IWICImagingFactory>,
-) -> windows::core::Result<(String, Vec<ActiveSessionHandle>)> {
-    let enumerator: IMMDeviceEnumerator =
-        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+) -> windows::core::Result<Vec<ActiveSessionHandle>> {
     let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
     let device_id = if let Ok(pwstr) = device.GetId() {
         let s = pwstr.to_string().unwrap_or_default();
@@ -209,7 +249,14 @@ unsafe fn enumerate_active_sessions(
     } else {
         String::new()
     };
-    let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+    let need_activate = cached_manager
+        .as_ref()
+        .is_none_or(|(id, _)| id != &device_id);
+    if need_activate {
+        let mgr: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+        *cached_manager = Some((device_id, mgr));
+    }
+    let manager = &cached_manager.as_ref().unwrap().1;
     let session_enum: IAudioSessionEnumerator = manager.GetSessionEnumerator()?;
     let count = session_enum.GetCount()?;
 
@@ -289,22 +336,22 @@ unsafe fn enumerate_active_sessions(
         }
     }
 
-    Ok((device_id, by_pid.into_values().collect()))
+    Ok(by_pid.into_values().collect())
 }
 
 unsafe fn query_process_exe_path(pid: u32) -> Option<String> {
-    let handle = OpenProcess(
-        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-        false,
-        pid,
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_WIN32,
+        PWSTR(buf.as_mut_ptr()),
+        &mut len,
     )
-    .ok()
-    .or_else(|| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok())?;
-
-    let mut buf = vec![0u16; 512];
-    let len = K32GetModuleFileNameExW(handle, None, &mut buf);
+    .is_ok();
     let _ = windows::Win32::Foundation::CloseHandle(handle);
-    if len == 0 {
+    if !ok || len == 0 {
         return None;
     }
     Some(String::from_utf16_lossy(&buf[..len as usize]))

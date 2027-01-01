@@ -3,8 +3,32 @@ pub mod uia_progress;
 
 use crate::audio::{AudioSessionInfo, IconBitmap};
 use crate::config::ColorTheme;
+use crate::lyrics::LiveLyricLine;
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+thread_local! {
+    static FALLBACK_PALETTE_CACHE: RefCell<Option<(usize, bool, Option<OpticalPalette>)>> =
+        const { RefCell::new(None) };
+}
+
+fn cached_extract_optical_palette(
+    bmp: &Arc<IconBitmap>,
+    is_light_theme: bool,
+) -> Option<OpticalPalette> {
+    let ptr_key = Arc::as_ptr(bmp) as usize;
+    FALLBACK_PALETTE_CACHE.with(|cell| {
+        if let Some((cached_ptr, cached_light, cached_pal)) = *cell.borrow() {
+            if cached_ptr == ptr_key && cached_light == is_light_theme {
+                return cached_pal;
+            }
+        }
+        let pal = extract_optical_palette(&bmp.pixels, bmp.width, bmp.height, is_light_theme);
+        *cell.borrow_mut() = Some((ptr_key, is_light_theme, pal));
+        pal
+    })
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RgbColor {
@@ -107,6 +131,8 @@ pub struct SmtcSnapshot {
     pub session_index: usize,
     pub session_count: usize,
     pub session_switch_seq: u64,
+    pub has_live_lyrics: bool,
+    pub live_lyric: Option<LiveLyricLine>,
 }
 
 impl Default for SmtcSnapshot {
@@ -131,6 +157,8 @@ impl Default for SmtcSnapshot {
             session_index: 0,
             session_count: 0,
             session_switch_seq: 0,
+            has_live_lyrics: false,
+            live_lyric: None,
         }
     }
 }
@@ -163,6 +191,8 @@ pub struct UnifiedMediaState {
     pub track_revision: u64,
     #[allow(dead_code)]
     pub has_audio: bool,
+    pub has_smtc_live_lyrics: bool,
+    pub smtc_live_lyric: Option<LiveLyricLine>,
 }
 
 pub fn fuse_media_state(
@@ -224,7 +254,7 @@ pub fn fuse_media_state(
         .or_else(|| {
             icon_or_art
                 .as_ref()
-                .and_then(|bmp| extract_optical_palette(&bmp.pixels, bmp.width, bmp.height, is_light_theme))
+                .and_then(|bmp| cached_extract_optical_palette(bmp, is_light_theme))
         });
 
         // Count other concurrently sounding apps that don't match primary source
@@ -251,6 +281,8 @@ pub fn fuse_media_state(
             extra_sources_count,
             track_revision: smtc.track_revision,
             has_audio: true,
+            has_smtc_live_lyrics: smtc.has_live_lyrics,
+            smtc_live_lyric: smtc.live_lyric.clone(),
         };
     }
 
@@ -268,7 +300,7 @@ pub fn fuse_media_state(
         let album_palette = top
             .icon_bgra
             .as_ref()
-            .and_then(|bmp| extract_optical_palette(&bmp.pixels, bmp.width, bmp.height, is_light_theme));
+            .and_then(|bmp| cached_extract_optical_palette(bmp, is_light_theme));
         let extra_sources_count = active_emitting.len().saturating_sub(1);
 
         return UnifiedMediaState {
@@ -289,6 +321,8 @@ pub fn fuse_media_state(
             extra_sources_count,
             track_revision: 0,
             has_audio: !is_silent || top.peak > 0.002,
+            has_smtc_live_lyrics: false,
+            smtc_live_lyric: None,
         };
     }
 
@@ -314,6 +348,8 @@ pub fn fuse_media_state(
         extra_sources_count: 0,
         track_revision: 0,
         has_audio: !is_silent,
+        has_smtc_live_lyrics: false,
+        smtc_live_lyric: None,
     }
 }
 

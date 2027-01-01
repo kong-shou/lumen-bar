@@ -49,6 +49,11 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
           "$hash  lumen-bar-windows-x64.zip" | Out-File -FilePath "$zipPath.sha256" -Encoding ascii -NoNewline
 
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        run: |
+          ./scripts/build-installer.ps1 -SkipBuild
+
       - name: Extract release notes from CHANGELOG.md
         shell: pwsh
         run: |
@@ -81,4 +86,6 @@ jobs:
           files: |
             dist/lumen-bar-windows-x64.zip
             dist/lumen-bar-windows-x64.zip.sha256
+            dist/LumenBar-Setup-*-x64.exe
+            dist/LumenBar-Setup-*-x64.exe.sha256
           generate_release_notes: true

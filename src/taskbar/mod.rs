@@ -15,7 +15,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, TreeScope_Descendants,
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, TreeScope_Descendants,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
@@ -84,9 +84,34 @@ struct UiaBlankSpan {
     updated_at: Instant,
 }
 
+struct TaskbarCache {
+    taskbars: Vec<HWND>,
+    taskbars_updated_at: Option<Instant>,
+    is_light_theme: bool,
+    theme_updated_at: Option<Instant>,
+    fullscreen_active: bool,
+    fullscreen_updated_at: Option<Instant>,
+    fullscreen_monitor: (i32, i32, i32, i32),
+}
+
+impl Default for TaskbarCache {
+    fn default() -> Self {
+        Self {
+            taskbars: Vec::new(),
+            taskbars_updated_at: None,
+            is_light_theme: false,
+            theme_updated_at: None,
+            fullscreen_active: false,
+            fullscreen_updated_at: None,
+            fullscreen_monitor: (0, 0, 0, 0),
+        }
+    }
+}
+
 pub struct TaskbarTracker {
     uia_span: Arc<Mutex<Option<UiaBlankSpan>>>,
     probe_req: Arc<Mutex<(usize, DockAlignment)>>,
+    cache: Mutex<TaskbarCache>,
 }
 
 impl TaskbarTracker {
@@ -102,27 +127,33 @@ impl TaskbarTracker {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let uia: Option<IUIAutomation> =
                     CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+                let true_cond: Option<IUIAutomationCondition> =
+                    uia.as_ref().and_then(|auto| auto.CreateTrueCondition().ok());
                 let mut last_req = (usize::MAX, DockAlignment::Auto);
                 let mut last_probe = Instant::now() - Duration::from_secs(10);
                 loop {
                     let cur_req = *req_bg.lock();
-                    if cur_req != last_req || last_probe.elapsed() >= Duration::from_millis(1100) {
+                    if cur_req != last_req || last_probe.elapsed() >= Duration::from_millis(2500) {
                         last_req = cur_req;
                         last_probe = Instant::now();
-                        if let Some(ref auto) = uia {
+                        if let (Some(ref auto), Some(ref cond)) = (&uia, &true_cond) {
                             let tbs = enumerate_taskbar_windows();
                             if !tbs.is_empty() {
                                 let idx = cur_req.0.min(tbs.len() - 1);
                                 let is_primary = idx == 0;
-                                if let Some(span) =
-                                    probe_taskbar_blank_uia(auto, tbs[idx], is_primary, cur_req.1)
-                                {
+                                if let Some(span) = probe_taskbar_blank_uia(
+                                    auto,
+                                    cond,
+                                    tbs[idx],
+                                    is_primary,
+                                    cur_req.1,
+                                ) {
                                     *uia_bg.lock() = Some(span);
                                 }
                             }
                         }
                     }
-                    thread::sleep(Duration::from_millis(120));
+                    thread::sleep(Duration::from_millis(220));
                 }
             })
             .ok();
@@ -130,7 +161,15 @@ impl TaskbarTracker {
         Self {
             uia_span,
             probe_req,
+            cache: Mutex::new(TaskbarCache::default()),
         }
+    }
+
+    pub fn invalidate_cache(&self) {
+        let mut c = self.cache.lock();
+        c.taskbars_updated_at = None;
+        c.theme_updated_at = None;
+        c.fullscreen_updated_at = None;
     }
 
     pub fn query(
@@ -143,17 +182,30 @@ impl TaskbarTracker {
         *self.probe_req.lock() = (target_monitor, dock_alignment);
 
         unsafe {
-            let tbs = enumerate_taskbar_windows();
-            if tbs.is_empty() {
-                return TaskbarGeometry {
-                    should_hide: true,
-                    hide_reason: "no_shell_tray",
-                    ..Default::default()
-                };
-            }
-            let monitor_count = tbs.len();
-            let active_monitor_idx = target_monitor.min(monitor_count - 1);
-            let tb_hwnd = tbs[active_monitor_idx];
+            let now = Instant::now();
+            let (monitor_count, active_monitor_idx, tb_hwnd) = {
+                let mut c = self.cache.lock();
+                let need_refresh = c.taskbars.is_empty()
+                    || c.taskbars_updated_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(1500))
+                    || c.taskbars
+                        .iter()
+                        .any(|&h| h.is_invalid() || !IsWindow(h).as_bool());
+                if need_refresh {
+                    c.taskbars = enumerate_taskbar_windows();
+                    c.taskbars_updated_at = Some(now);
+                }
+                if c.taskbars.is_empty() {
+                    return TaskbarGeometry {
+                        should_hide: true,
+                        hide_reason: "no_shell_tray",
+                        ..Default::default()
+                    };
+                }
+                let mc = c.taskbars.len();
+                let idx = target_monitor.min(mc - 1);
+                (mc, idx, c.taskbars[idx])
+            };
             if tb_hwnd.is_invalid() || !IsWindow(tb_hwnd).as_bool() {
                 return TaskbarGeometry {
                     should_hide: true,
@@ -193,11 +245,35 @@ impl TaskbarTracker {
 
             let tb_visible = IsWindowVisible(tb_hwnd).as_bool();
             let auto_hidden = tb_rect.top >= mon_rect.bottom - 4 || tb_height < 24;
-            let fullscreen = hide_in_fullscreen && is_fullscreen_active(own_hwnd, tb_hwnd, mon_rect);
+            let mon_tuple = (mon_rect.left, mon_rect.top, mon_rect.right, mon_rect.bottom);
+            let fullscreen = if hide_in_fullscreen {
+                let mut c = self.cache.lock();
+                let need_fs = c.fullscreen_monitor != mon_tuple
+                    || c.fullscreen_updated_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(500));
+                if need_fs {
+                    c.fullscreen_active = is_fullscreen_active(own_hwnd, tb_hwnd, mon_rect);
+                    c.fullscreen_updated_at = Some(now);
+                    c.fullscreen_monitor = mon_tuple;
+                }
+                c.fullscreen_active
+            } else {
+                false
+            };
             let (should_hide, hide_reason) =
                 resolve_strip_visibility(tb_visible, auto_hidden, fullscreen, hide_in_fullscreen);
 
-            let is_light_theme = read_system_uses_light_theme();
+            let is_light_theme = {
+                let mut c = self.cache.lock();
+                let need_theme = c
+                    .theme_updated_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(2000));
+                if need_theme {
+                    c.is_light_theme = read_system_uses_light_theme();
+                    c.theme_updated_at = Some(now);
+                }
+                c.is_light_theme
+            };
 
             // Fallback bounds before UIA probe arrives
             let pad = (6.0 * dpi_scale).round() as i32;
@@ -222,7 +298,7 @@ impl TaskbarTracker {
             if let Some(span) = *self.uia_span.lock() {
                 if span.tb_hwnd == tb_hwnd.0 as isize
                     && span.dock_alignment == dock_alignment
-                    && span.updated_at.elapsed() < Duration::from_secs(6)
+                    && span.updated_at.elapsed() < Duration::from_secs(10)
                     && span.safe_right > span.safe_left + (80.0 * dpi_scale) as i32
                     && span.safe_left >= tb_rect.left
                     && span.safe_right <= tb_rect.right
@@ -253,6 +329,14 @@ impl TaskbarTracker {
     }
 }
 
+fn utf16_eq_ascii(slice: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    if slice.len() != bytes.len() {
+        return false;
+    }
+    slice.iter().zip(bytes.iter()).all(|(&u, &b)| u == b as u16)
+}
+
 unsafe fn enumerate_taskbar_windows() -> Vec<HWND> {
     let mut out = Vec::new();
     if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
@@ -269,18 +353,15 @@ unsafe fn enumerate_taskbar_windows() -> Vec<HWND> {
         }
         let mut cls_buf = [0u16; 64];
         let len = GetClassNameW(hwnd, &mut cls_buf);
-        if len > 0 {
-            let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
-            if cls == "Shell_SecondaryTrayWnd" {
-                let mut r = RECT::default();
-                let left = if GetWindowRect(hwnd, &mut r).is_ok() {
-                    r.left
-                } else {
-                    0
-                };
-                let vec = &mut *(lparam.0 as *mut Vec<(i32, HWND)>);
-                vec.push((left, hwnd));
-            }
+        if len > 0 && utf16_eq_ascii(&cls_buf[..len as usize], "Shell_SecondaryTrayWnd") {
+            let mut r = RECT::default();
+            let left = if GetWindowRect(hwnd, &mut r).is_ok() {
+                r.left
+            } else {
+                0
+            };
+            let vec = &mut *(lparam.0 as *mut Vec<(i32, HWND)>);
+            vec.push((left, hwnd));
         }
         BOOL(1)
     }
@@ -339,6 +420,7 @@ pub fn select_dock_span(
 
 unsafe fn probe_taskbar_blank_uia(
     auto: &IUIAutomation,
+    cond: &IUIAutomationCondition,
     tb_hwnd: HWND,
     is_primary: bool,
     dock_alignment: DockAlignment,
@@ -371,8 +453,7 @@ unsafe fn probe_taskbar_blank_uia(
     }
 
     let root = auto.ElementFromHandle(tb_hwnd).ok()?;
-    let cond = auto.CreateTrueCondition().ok()?;
-    let elements = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+    let elements = root.FindAll(TreeScope_Descendants, cond).ok()?;
     let len = elements.Length().ok()?;
 
     let mut widgets_right: Option<i32> = None;
@@ -509,11 +590,11 @@ unsafe fn is_fullscreen_active(own_hwnd: HWND, tb_hwnd: HWND, monitor_rect: RECT
     let mut cls_buf = [0u16; 64];
     let len = GetClassNameW(fg, &mut cls_buf);
     if len > 0 {
-        let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
-        if cls == "Progman"
-            || cls == "WorkerW"
-            || cls == "Shell_TrayWnd"
-            || cls == "Shell_SecondaryTrayWnd"
+        let cls = &cls_buf[..len as usize];
+        if utf16_eq_ascii(cls, "Progman")
+            || utf16_eq_ascii(cls, "WorkerW")
+            || utf16_eq_ascii(cls, "Shell_TrayWnd")
+            || utf16_eq_ascii(cls, "Shell_SecondaryTrayWnd")
         {
             return false;
         }
@@ -534,14 +615,10 @@ unsafe fn is_fullscreen_active(own_hwnd: HWND, tb_hwnd: HWND, monitor_rect: RECT
 
 fn read_system_uses_light_theme() -> bool {
     unsafe {
-        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
-            .encode_utf16()
-            .collect();
-        let val_name: Vec<u16> = "SystemUsesLightTheme\0".encode_utf16().collect();
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
             0,
             KEY_READ,
             &mut hkey,
@@ -554,7 +631,7 @@ fn read_system_uses_light_theme() -> bool {
         let mut data_size = std::mem::size_of::<u32>() as u32;
         let ok = RegQueryValueExW(
             hkey,
-            PCWSTR(val_name.as_ptr()),
+            w!("SystemUsesLightTheme"),
             None,
             None,
             Some(&mut data as *mut u32 as *mut u8),

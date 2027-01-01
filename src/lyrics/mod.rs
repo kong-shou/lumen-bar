@@ -1,3 +1,8 @@
+pub mod native_feed;
+
+pub use native_feed::spawn_native_lyric_pipe_server;
+
+use crate::i18n::{tr, ResolvedLang};
 use flate2::read::ZlibDecoder;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -8,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
@@ -25,6 +30,10 @@ pub struct LyricWord {
     pub start_secs: f64,
     pub end_secs: f64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruby: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub romaji: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +41,10 @@ pub struct LyricLine {
     pub time_secs: f64,
     pub text: String,
     pub translation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruby: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub romaji: Option<String>,
     #[serde(default)]
     pub words: Vec<LyricWord>,
 }
@@ -40,9 +53,502 @@ pub struct LyricLine {
 pub struct ActiveLyric {
     pub text: String,
     pub translation: Option<String>,
+    pub ruby: Option<String>,
+    pub romaji: Option<String>,
     pub progress: f32,
     pub karaoke_char_progress: f32,
     pub line_index: usize,
+}
+
+pub const SMTC_LYRIC_SOURCE_NAME: &str = "SMTC 自动歌词";
+pub const NATIVE_APP_LYRIC_SOURCE_NAME: &str = "自有软件";
+
+/// Strict lyric source priority tiers (higher discriminant wins).
+/// Reserved highest priority for our own companion software, followed by SMTC auto-lyrics,
+/// and finally local/online fetched lyric providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LyricSourceTier {
+    ExternalFetched = 100,
+    SmtcLive = 200,
+    NativeApp = 300,
+}
+
+/// Real-time single-line lyric payload pushed by SMTC or our own companion software.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveLyricLine {
+    pub text: String,
+    pub translation: Option<String>,
+    pub ruby: Option<String>,
+    pub romaji: Option<String>,
+    pub progress: Option<f32>,
+    pub karaoke_progress: Option<f32>,
+}
+
+/// Reserved highest-priority lyric feed slot for direct integration with our own software.
+/// Supports full timed YRC/TTML/LRC lyric sheets (`lines`) + millisecond playback clock anchors
+/// or live pushed lines (`live_line`), with automatic TTL expiration and broken-pipe cleanup.
+#[derive(Debug, Clone)]
+pub struct NativeAppLyricFeed {
+    pub active: bool,
+    /// Optional exact track key binding; when empty, matches via (`app_id`/`source_name`, `title`).
+    pub track_key: String,
+    pub source_name: String,
+    pub app_id: String,
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub lyric_format: String,
+    pub has_lyrics: bool,
+    pub instrumental: bool,
+    pub lines: Vec<LyricLine>,
+    pub live_line: Option<LiveLyricLine>,
+    pub has_clock: bool,
+    pub anchor_pos_secs: f64,
+    pub anchor_instant: Instant,
+    pub duration_secs: f64,
+    pub is_playing: bool,
+    pub playback_rate: f64,
+    pub conn_id: u64,
+    pub updated_at: Instant,
+    pub ttl: Duration,
+}
+
+impl Default for NativeAppLyricFeed {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            active: false,
+            track_key: String::new(),
+            source_name: NATIVE_APP_LYRIC_SOURCE_NAME.to_string(),
+            app_id: String::new(),
+            track_id: String::new(),
+            title: String::new(),
+            artist: String::new(),
+            lyric_format: String::new(),
+            has_lyrics: false,
+            instrumental: false,
+            lines: Vec::new(),
+            live_line: None,
+            has_clock: false,
+            anchor_pos_secs: 0.0,
+            anchor_instant: now,
+            duration_secs: 0.0,
+            is_playing: false,
+            playback_rate: 1.0,
+            conn_id: 0,
+            updated_at: now,
+            ttl: Duration::from_secs(15),
+        }
+    }
+}
+
+impl NativeAppLyricFeed {
+    pub fn is_alive(&self, now: Instant) -> bool {
+        self.active && now.saturating_duration_since(self.updated_at) <= self.ttl
+    }
+
+    pub fn clear_if_owner(&mut self, conn_id: u64) {
+        if self.conn_id == 0 || self.conn_id == conn_id {
+            self.active = false;
+            self.has_clock = false;
+            self.lines.clear();
+            self.live_line = None;
+            self.track_id.clear();
+            self.title.clear();
+            self.artist.clear();
+            self.lyric_format.clear();
+            self.has_lyrics = false;
+            self.instrumental = false;
+        }
+    }
+
+    pub fn display_source_name(&self) -> String {
+        let base = self.source_name.trim();
+        let base = if base.is_empty() {
+            NATIVE_APP_LYRIC_SOURCE_NAME
+        } else {
+            base
+        };
+        if self.instrumental && self.lines.is_empty() {
+            return format!("{base} · 纯音乐");
+        }
+        if !self.lines.is_empty() {
+            match self.lyric_format.as_str() {
+                "yrc" => return format!("{base} · YRC"),
+                "ttml" => return format!("{base} · TTML"),
+                "lrc" => return format!("{base} · LRC"),
+                _ => {}
+            }
+        }
+        base.to_string()
+    }
+
+    pub fn current_position_secs(&self, now: Instant) -> Option<f64> {
+        if !self.is_alive(now) || !self.has_clock {
+            return None;
+        }
+        let rate = self.playback_rate.clamp(0.25, 4.0);
+        let elapsed = if self.is_playing {
+            now.saturating_duration_since(self.anchor_instant)
+                .as_secs_f64()
+                * rate
+        } else {
+            0.0
+        };
+        let pos = self.anchor_pos_secs + elapsed;
+        Some(if self.duration_secs > 0.5 {
+            pos.clamp(0.0, self.duration_secs)
+        } else {
+            pos.max(0.0)
+        })
+    }
+
+    pub fn matches_track(&self, track_key: &str, now: Instant) -> bool {
+        if !self.is_alive(now) || track_key.is_empty() {
+            return false;
+        }
+        if !self.track_key.is_empty() {
+            return self.track_key == track_key;
+        }
+        if !self.title.is_empty() {
+            let mut parts = track_key.split("||");
+            let smtc_source_id = parts.next().unwrap_or("");
+            let smtc_title = parts.next().unwrap_or("");
+            let smtc_artist = parts.next().unwrap_or("");
+            if !native_titles_match(&self.title, smtc_title) {
+                return false;
+            }
+            if native_feed::native_app_matches_source(
+                &self.app_id,
+                &self.source_name,
+                smtc_source_id,
+            ) {
+                return true;
+            }
+            // Fallback for Windows Start-Menu shortcut autogenerated AUMIDs when both title & artist match.
+            return native_feed::is_autogenerated_aumid(smtc_source_id)
+                && !self.artist.is_empty()
+                && !smtc_artist.is_empty()
+                && artist_matches(&self.artist, smtc_artist);
+        }
+        true
+    }
+}
+
+fn native_titles_match(native_title: &str, smtc_title: &str) -> bool {
+    let a = native_title.trim();
+    let b = smtc_title.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let sa = strip_title_decorations(a);
+    let sb = strip_title_decorations(b);
+    !sa.is_empty() && sa.eq_ignore_ascii_case(&sb)
+}
+
+pub type SharedNativeLyrics = Arc<Mutex<NativeAppLyricFeed>>;
+
+pub fn create_native_lyrics_slot() -> SharedNativeLyrics {
+    Arc::new(Mutex::new(NativeAppLyricFeed::default()))
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedLyric {
+    pub active: Option<ActiveLyric>,
+    #[allow(dead_code)]
+    pub tier: Option<LyricSourceTier>,
+    pub source_name: String,
+    pub instrumental: bool,
+}
+
+/// Parses raw live lyric text pushed through SMTC (supporting single-line and `\n`-delimited bilingual lines).
+/// Returns `None` for empty strings or pure decorative/interlude placeholders (e.g., `"♪"`, `"..."`).
+pub fn parse_smtc_lyric_text(raw: &str) -> Option<LiveLyricLine> {
+    let cleaned_lines: Vec<String> = raw
+        .replace('\r', "")
+        .split('\n')
+        .map(|part| {
+            let trimmed = part
+                .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}' || c == '\u{200b}');
+            let without_ts = strip_leading_lrc_timestamps(trimmed);
+            without_ts
+                .trim_matches(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '♪' | '♫' | '♬' | '♩' | '🎵' | '🎶' | '🎤')
+                })
+                .to_string()
+        })
+        .filter(|s| !is_empty_or_placeholder_lyric(s))
+        .collect();
+
+    let first = cleaned_lines.first()?.clone();
+    let second = cleaned_lines
+        .get(1)
+        .filter(|s| *s != &first)
+        .cloned();
+
+    Some(LiveLyricLine {
+        text: first,
+        translation: second,
+        ruby: None,
+        romaji: None,
+        progress: None,
+        karaoke_progress: None,
+    })
+}
+
+fn strip_leading_lrc_timestamps(mut s: &str) -> &str {
+    loop {
+        let t = s.trim_start();
+        let Some(rest) = t.strip_prefix('[') else {
+            return t;
+        };
+        let Some(close) = rest.find(']') else {
+            return t;
+        };
+        let tag = &rest[..close];
+        let is_ts = !tag.is_empty()
+            && tag.contains(':')
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b':' || b == b'.');
+        if is_ts {
+            s = &rest[close + 1..];
+        } else {
+            return t;
+        }
+    }
+}
+
+fn is_empty_or_placeholder_lyric(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return true;
+    }
+    t.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '·'
+                    | '•'
+                    | '…'
+                    | '-'
+                    | '—'
+                    | '–'
+                    | '~'
+                    | '～'
+                    | '_'
+                    | '='
+                    | '/'
+                    | '|'
+                    | '♪'
+                    | '♫'
+                    | '♬'
+                    | '♩'
+                    | '🎵'
+                    | '🎶'
+                    | '🎤'
+            )
+    })
+}
+
+/// Per-track sticky-ownership priority arbiter that eliminates competing/flickering lyrics.
+/// Enforces `NativeApp > SmtcLive > ExternalFetched` in Auto mode (`manual_candidate_index == 0`):
+/// once a higher-priority source takes ownership of a track, lower-priority sources can never
+/// steal the display back (even during instrumental interludes when live text is temporarily empty).
+#[derive(Debug, Default)]
+pub struct LyricSourceArbiter {
+    track_key: String,
+    locked_tier: Option<LyricSourceTier>,
+    active_source_name: String,
+    live_line_seq: usize,
+    last_live_signature: Option<(LyricSourceTier, String, Option<String>)>,
+    live_line_elapsed_secs: f32,
+    live_line_last_tick: Option<Instant>,
+}
+
+impl LyricSourceArbiter {
+    pub fn reset(&mut self) {
+        self.track_key.clear();
+        self.locked_tier = None;
+        self.active_source_name.clear();
+        self.live_line_seq = 0;
+        self.last_live_signature = None;
+        self.live_line_elapsed_secs = 0.0;
+        self.live_line_last_tick = None;
+    }
+
+    pub fn active_source_name(&self) -> &str {
+        &self.active_source_name
+    }
+
+    #[allow(dead_code)]
+    pub fn locked_tier(&self) -> Option<LyricSourceTier> {
+        self.locked_tier
+    }
+
+    fn reset_live_timing(&mut self) {
+        self.last_live_signature = None;
+        self.live_line_elapsed_secs = 0.0;
+        self.live_line_last_tick = None;
+    }
+
+    fn build_live_active(
+        &mut self,
+        tier: LyricSourceTier,
+        live: &LiveLyricLine,
+        is_playing: bool,
+        now: Instant,
+    ) -> ActiveLyric {
+        let changed = match &self.last_live_signature {
+            Some((prev_tier, prev_text, prev_trans)) => {
+                *prev_tier != tier
+                    || *prev_text != live.text
+                    || *prev_trans != live.translation
+            }
+            None => true,
+        };
+        if changed {
+            self.live_line_seq = self.live_line_seq.wrapping_add(1);
+            self.live_line_elapsed_secs = 0.0;
+            self.live_line_last_tick = Some(now);
+            self.last_live_signature = Some((tier, live.text.clone(), live.translation.clone()));
+        } else {
+            if is_playing {
+                if let Some(prev) = self.live_line_last_tick {
+                    let dt = now.saturating_duration_since(prev).as_secs_f32().min(0.25);
+                    self.live_line_elapsed_secs += dt;
+                }
+            }
+            self.live_line_last_tick = Some(now);
+        }
+
+        let est_dur = (live.text.chars().count() as f32 * 0.18).clamp(2.4, 6.0);
+        let fallback_prog = (self.live_line_elapsed_secs / est_dur).clamp(0.08, 1.0);
+        let progress = live.progress.unwrap_or(fallback_prog).clamp(0.0, 1.0);
+        let karaoke_char_progress = live
+            .karaoke_progress
+            .or(live.progress)
+            .unwrap_or(fallback_prog)
+            .clamp(0.0, 1.0);
+
+        ActiveLyric {
+            text: live.text.clone(),
+            translation: live.translation.clone(),
+            ruby: live.ruby.clone(),
+            romaji: live.romaji.clone(),
+            progress,
+            karaoke_char_progress,
+            line_index: self.live_line_seq,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve(
+        &mut self,
+        track_key: &str,
+        manual_candidate_index: usize,
+        native_feed: Option<&NativeAppLyricFeed>,
+        smtc_has_live_lyrics: bool,
+        smtc_live_lyric: Option<&LiveLyricLine>,
+        external_active: Option<ActiveLyric>,
+        external_source_name: &str,
+        pos_secs: f64,
+        is_playing: bool,
+        now: Instant,
+    ) -> ResolvedLyric {
+        if self.track_key != track_key {
+            self.reset();
+            self.track_key = track_key.to_string();
+        }
+        if track_key.is_empty() {
+            return ResolvedLyric {
+                active: None,
+                tier: None,
+                source_name: String::new(),
+                instrumental: false,
+            };
+        }
+
+        // Explicit manual source override via "Reload / Alt" (slots 1..4)
+        if manual_candidate_index > 0 {
+            self.reset_live_timing();
+            self.active_source_name = external_source_name.to_string();
+            let instrumental =
+                external_active.is_none() && external_source_name.contains("纯音乐");
+            return ResolvedLyric {
+                active: external_active,
+                tier: Some(LyricSourceTier::ExternalFetched),
+                source_name: external_source_name.to_string(),
+                instrumental,
+            };
+        }
+
+        // Tier 1 (Highest): Own companion software direct feed
+        if let Some(nf) = native_feed.filter(|nf| nf.matches_track(track_key, now)) {
+            self.locked_tier = Some(LyricSourceTier::NativeApp);
+            let source_name = nf.display_source_name();
+            self.active_source_name = source_name.clone();
+            let active = if !nf.lines.is_empty() {
+                self.reset_live_timing();
+                find_active_lyric(&nf.lines, pos_secs)
+            } else if let Some(ref live) = nf.live_line {
+                Some(self.build_live_active(LyricSourceTier::NativeApp, live, is_playing, now))
+            } else {
+                self.reset_live_timing();
+                None
+            };
+            let instrumental = nf.instrumental && active.is_none();
+            return ResolvedLyric {
+                active,
+                tier: Some(LyricSourceTier::NativeApp),
+                source_name,
+                instrumental,
+            };
+        } else if self.locked_tier == Some(LyricSourceTier::NativeApp) {
+            // Native app disconnected or expired -> cleanly release lock so SMTC/External can take over
+            self.locked_tier = None;
+            self.reset_live_timing();
+        }
+
+        // Tier 2: SMTC auto-lyrics (strictly higher than local/online fetched sources)
+        if smtc_has_live_lyrics || smtc_live_lyric.is_some() {
+            self.locked_tier = Some(LyricSourceTier::SmtcLive);
+        }
+        if self.locked_tier == Some(LyricSourceTier::SmtcLive) {
+            self.active_source_name = SMTC_LYRIC_SOURCE_NAME.to_string();
+            let active = if let Some(live) = smtc_live_lyric {
+                Some(self.build_live_active(LyricSourceTier::SmtcLive, live, is_playing, now))
+            } else {
+                self.reset_live_timing();
+                None
+            };
+            return ResolvedLyric {
+                active,
+                tier: Some(LyricSourceTier::SmtcLive),
+                source_name: SMTC_LYRIC_SOURCE_NAME.to_string(),
+                instrumental: false,
+            };
+        }
+
+        // Tier 3: Local/online fetched lyrics (fallback only when no higher-priority source owns the track)
+        self.reset_live_timing();
+        let instrumental = external_active.is_none() && external_source_name.contains("纯音乐");
+        if external_active.is_some() || !external_source_name.is_empty() {
+            self.locked_tier = Some(LyricSourceTier::ExternalFetched);
+            self.active_source_name = external_source_name.to_string();
+        }
+        let has_external = external_active.is_some() || instrumental;
+        ResolvedLyric {
+            active: external_active,
+            tier: has_external.then_some(LyricSourceTier::ExternalFetched),
+            source_name: external_source_name.to_string(),
+            instrumental,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -52,7 +558,7 @@ pub struct LyricsState {
     pub resolved_duration_secs: Option<f64>,
     pub resolved_artist: Option<String>,
     pub source_name: String,
-    #[allow(dead_code)]
+    pub request_seq: u64,
     pub loaded: bool,
 }
 
@@ -66,9 +572,10 @@ pub struct LyricQuery {
     pub duration_secs: f64,
     pub force_refresh: bool,
     pub candidate_index: usize,
+    pub request_seq: u64,
 }
 
-const LYRICS_CACHE_VERSION: u8 = 2;
+const LYRICS_CACHE_VERSION: u8 = 3;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CachedLyrics {
@@ -126,6 +633,7 @@ pub fn spawn_lyrics_service() -> (SharedLyrics, Sender<LyricQuery>) {
                     resolved_duration_secs: None,
                     resolved_artist: None,
                     source_name: String::new(),
+                    request_seq: req.request_seq,
                     loaded: false,
                 };
 
@@ -146,6 +654,7 @@ pub fn spawn_lyrics_service() -> (SharedLyrics, Sender<LyricQuery>) {
                                     resolved_duration_secs: None,
                                     resolved_artist: None,
                                     source_name: String::new(),
+                                    request_seq: req.request_seq,
                                     loaded: false,
                                 };
                                 result = fetch_or_load_lyrics(&req, &mut queue_cache);
@@ -164,6 +673,7 @@ pub fn spawn_lyrics_service() -> (SharedLyrics, Sender<LyricQuery>) {
                     guard.resolved_duration_secs = result.duration_secs;
                     guard.resolved_artist = result.artist;
                     guard.source_name = result.source_name;
+                    guard.request_seq = req.request_seq;
                     guard.loaded = true;
                 }
             }
@@ -187,6 +697,31 @@ pub fn format_single_line_lyric(
         }
     }
     text.trim().to_string()
+}
+
+pub fn format_inline_lyric(
+    text: &str,
+    phonetic: Option<&str>,
+    translation: Option<&str>,
+    show_translation: bool,
+) -> String {
+    let base = text.trim();
+    let ph = phonetic
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != base);
+    let tr = if show_translation {
+        translation
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && *t != base)
+    } else {
+        None
+    };
+    match (ph, tr) {
+        (Some(p), Some(t)) => format!("{base} ({p})  ·  {t}"),
+        (Some(p), None) => format!("{base}  ·  {p}"),
+        (None, Some(t)) => format!("{base}  ·  {t}"),
+        (None, None) => base.to_string(),
+    }
 }
 
 fn cache_path_for(track_key: &str) -> Option<PathBuf> {
@@ -251,23 +786,16 @@ fn fetch_or_load_lyrics(req: &LyricQuery, queue_cache: &mut PlayingListCache) ->
         if let Some(path) = cache_path_for(&req.track_key) {
             if let Ok(raw) = fs::read_to_string(&path) {
                 if let Ok(mut cached) = serde_json::from_str::<CachedLyrics>(&raw) {
-                    let stale_krc =
-                        cached.cache_version < LYRICS_CACHE_VERSION && cached.source_name.contains("KRC");
-                    if !stale_krc && !cached.lines.is_empty() {
-                        let mut changed = cached.cache_version < LYRICS_CACHE_VERSION;
+                    if cached.cache_version >= LYRICS_CACHE_VERSION && !cached.lines.is_empty() {
                         if let Some(auth_dur) = authoritative_duration {
                             let mismatch = cached
                                 .duration_secs
                                 .is_none_or(|cd| (cd - auth_dur).abs() > 2.0);
                             if mismatch {
                                 cached.duration_secs = Some(auth_dur);
-                                changed = true;
-                            }
-                        }
-                        cached.cache_version = LYRICS_CACHE_VERSION;
-                        if changed {
-                            if let Ok(json) = serde_json::to_string(&cached) {
-                                let _ = fs::write(&path, json);
+                                if let Ok(json) = serde_json::to_string(&cached) {
+                                    let _ = fs::write(&path, json);
+                                }
                             }
                         }
                         return cached;
@@ -332,19 +860,30 @@ fn fetch_or_load_lyrics(req: &LyricQuery, queue_cache: &mut PlayingListCache) ->
             }
         } else if is_netease_source(req) {
             if let Some((exact_id, exact_dur)) = netease_queue_match {
-                let lines = fetch_netease_lyric_by_id(exact_id);
-                if !lines.is_empty() {
-                    result.lines = lines;
-                    result.duration_secs = authoritative_duration.or((exact_dur > 5.0).then_some(exact_dur));
-                    result.artist = resolved_artist.clone();
-                    result.source_name = "网易云本地/精准匹配".to_string();
+                match fetch_netease_lyric_outcome_by_id(exact_id) {
+                    NeteaseLyricOutcome::Found(lines) => {
+                        result.lines = lines;
+                        result.duration_secs =
+                            authoritative_duration.or((exact_dur > 5.0).then_some(exact_dur));
+                        result.artist = resolved_artist.clone();
+                        result.source_name = "网易云本地/精准匹配".to_string();
+                    }
+                    NeteaseLyricOutcome::Instrumental => {
+                        result.duration_secs =
+                            authoritative_duration.or((exact_dur > 5.0).then_some(exact_dur));
+                        result.artist = resolved_artist.clone();
+                        result.source_name = "网易云纯音乐".to_string();
+                    }
+                    NeteaseLyricOutcome::Empty => {}
                 }
             }
         }
     }
 
     // 3. Universal multi-provider online API lookup & candidate rotation
-    if result.lines.is_empty() {
+    let skip_universal_instrumental =
+        req.candidate_index == 0 && result.source_name == "网易云纯音乐";
+    if result.lines.is_empty() && !skip_universal_instrumental {
         let effective_artist = resolved_artist.as_deref().unwrap_or(&inferred_artist);
         let effective_dur = authoritative_duration
             .or(metadata_duration)
@@ -392,18 +931,15 @@ fn fetch_universal_online_lyrics(
         title_variants.push(base_title);
     }
 
-    let providers: [u8; 4] = if candidate_index == 0 {
-        [0, 1, 2, 3]
-    } else {
-        match candidate_index % 4 {
-            1 => [0, 2, 3, 1],
-            2 => [2, 3, 0, 1],
-            3 => [3, 0, 1, 2],
-            _ => [1, 0, 2, 3],
-        }
+    let slot = candidate_index % LYRIC_SOURCE_SLOTS;
+    let providers: [u8; 4] = match slot {
+        1 => [1, 2, 3, 0],
+        2 => [2, 3, 0, 1],
+        3 => [3, 0, 1, 2],
+        _ => [0, 1, 2, 3],
     };
-    let netease_pick = candidate_index / 4;
-    let kugou_pick = candidate_index / 4;
+    let netease_pick = 0;
+    let kugou_pick = 0;
 
     for p in providers {
         match p {
@@ -549,6 +1085,8 @@ fn parse_krc_words_and_clean(body: &str, line_start_secs: f64) -> (String, Vec<L
                         start_secs,
                         end_secs,
                         text: seg_text.to_string(),
+                        ruby: None,
+                        romaji: None,
                     });
                 }
             }
@@ -662,6 +1200,8 @@ pub fn parse_krc(text: &str) -> (Vec<LyricLine>, Option<f64>, Option<String>) {
             time_secs,
             text: clean_text,
             translation,
+            ruby: None,
+            romaji: None,
             words,
         });
     }
@@ -723,12 +1263,19 @@ fn find_kugou_local_krc(
     let full_norm = normalize_match_str(title);
     let base_title = strip_title_decorations(title);
     let base_norm = normalize_match_str(&base_title);
-    let artist_norm = normalize_match_str(artist);
+    let has_artist = !artist.trim().is_empty();
 
     if let (Some(hash), Ok(local)) = (target_hash, std::env::var("LOCALAPPDATA")) {
         let temp_krc = PathBuf::from(&local).join("Temp").join(format!("{hash}.krc"));
         if let Some(parsed) = try_parse_krc_file(&temp_krc, None) {
-            return Some(parsed);
+            let ar_ok = !has_artist
+                || parsed
+                    .artist
+                    .as_deref()
+                    .is_none_or(|pa| pa.trim().is_empty() || artist_matches(artist, pa));
+            if ar_ok {
+                return Some(parsed);
+            }
         }
     }
 
@@ -778,12 +1325,11 @@ fn find_kugou_local_krc(
                     score += 65.0;
                 }
 
-                if score > 0.0 && !artist_norm.is_empty() {
-                    let fa_norm = normalize_match_str(fa);
-                    if !fa_norm.is_empty()
-                        && (fa_norm.contains(&artist_norm) || artist_norm.contains(&fa_norm))
-                    {
+                if score > 0.0 && has_artist && !fa.is_empty() {
+                    if artist_matches(artist, fa) {
                         score += 45.0;
+                    } else {
+                        continue;
                     }
                 }
             } else {
@@ -854,7 +1400,9 @@ fn find_kugou_local_krc(
                         && (ti_base == base_norm
                             || ti_norm.contains(&base_norm)
                             || base_norm.contains(&ti_base)));
-                if matched {
+                let ar = extract_krc_header(&text, "ar:").unwrap_or_default();
+                let ar_ok = !has_artist || ar.trim().is_empty() || artist_matches(artist, &ar);
+                if matched && ar_ok {
                     let (lines, duration_secs, header_ar) = parse_krc(&text);
                     if !lines.is_empty() {
                         return Some(CachedLyrics {
@@ -989,10 +1537,11 @@ fn search_kugou_metadata(title: &str, artist: &str) -> Option<(String, String, f
             if score == 0.0 {
                 continue;
             }
-            if !target_artist.is_empty() {
-                let sa = normalize_match_str(singer);
-                if !sa.is_empty() && (sa.contains(&target_artist) || target_artist.contains(&sa)) {
+            if !target_artist.is_empty() && !singer.is_empty() {
+                if artist_matches(artist, singer) {
                     score += 40.0;
+                } else {
+                    continue;
                 }
             }
             if best.as_ref().is_none_or(|(bs, _, _, _)| score > *bs) {
@@ -1055,54 +1604,129 @@ fn fetch_kugou_lyrics_online(
     if cands.is_empty() {
         return CachedLyrics::default();
     }
-    let top = &cands[candidate_pick.min(cands.len() - 1)];
-    let cand_dur = top["duration"]
-        .as_f64()
-        .filter(|&ms| ms > 5000.0)
-        .map(|ms| ms / 1000.0);
-    let id = top["id"].as_str().unwrap_or("");
-    let accesskey = top["accesskey"].as_str().unwrap_or("");
-    if id.is_empty() || accesskey.is_empty() {
+
+    let target_title_norm = normalize_match_str(&clean_song_title(title));
+    let target_base_norm = normalize_match_str(&strip_title_decorations(title));
+    let has_hash = hash.is_some_and(|h| !h.is_empty());
+    let has_artist = !artist.trim().is_empty();
+
+    let mut ranked: Vec<(f64, &Value)> = Vec::new();
+    for cand in cands {
+        let id = cand["id"].as_str().unwrap_or("");
+        let accesskey = cand["accesskey"].as_str().unwrap_or("");
+        if id.is_empty() || accesskey.is_empty() {
+            continue;
+        }
+        let cand_song = cand["song"].as_str().unwrap_or("").trim();
+        let cand_singer = cand["singer"].as_str().unwrap_or("").trim();
+        let mut score = 50.0f64;
+
+        if !cand_song.is_empty() && !has_hash {
+            let cs_norm = normalize_match_str(cand_song);
+            let cs_base = normalize_match_str(&strip_title_decorations(cand_song));
+            if !target_title_norm.is_empty() && cs_norm == target_title_norm {
+                score += 40.0;
+            } else if !target_base_norm.is_empty()
+                && !cs_base.is_empty()
+                && (cs_base == target_base_norm
+                    || cs_norm.contains(&target_base_norm)
+                    || target_base_norm.contains(&cs_base))
+            {
+                score += 20.0;
+            } else {
+                continue;
+            }
+        }
+
+        if has_artist && !cand_singer.is_empty() {
+            if artist_matches(artist, cand_singer) {
+                score += 45.0;
+            } else {
+                continue;
+            }
+        }
+
+        let cdur = cand["duration"]
+            .as_f64()
+            .filter(|&ms| ms > 5000.0)
+            .map(|ms| ms / 1000.0);
+        if duration_secs > 5.0 {
+            if let Some(d) = cdur {
+                let diff = (d - duration_secs).abs();
+                if diff <= 3.5 {
+                    score += 25.0 - diff * 3.0;
+                } else {
+                    score -= diff.min(25.0);
+                }
+            }
+        }
+        ranked.push((score, cand));
+    }
+    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    if ranked.is_empty() {
         return CachedLyrics::default();
     }
 
-    let dl_path = format!(
-        "/download?ver=1&client=pc&id={}&accesskey={}&fmt=krc&charset=utf8",
-        url_encode(id),
-        url_encode(accesskey)
-    );
-    let Some(dl_json) = winhttp_request_timeout(
-        "lyrics.kugou.com",
-        80,
-        false,
-        "GET",
-        &dl_path,
-        "User-Agent: Mozilla/5.0\r\n",
-        None,
-        2200,
-    ) else {
-        return CachedLyrics::default();
-    };
-    let Ok(dl_val) = serde_json::from_str::<Value>(&dl_json) else {
-        return CachedLyrics::default();
-    };
-    let Some(content_b64) = dl_val["content"].as_str() else {
-        return CachedLyrics::default();
-    };
-    let Some(raw_bytes) = base64_decode(content_b64) else {
-        return CachedLyrics::default();
-    };
-    let Some(krc_text) = decrypt_krc(&raw_bytes) else {
-        return CachedLyrics::default();
-    };
-    let (lines, dur, ar) = parse_krc(&krc_text);
-    CachedLyrics {
-        lines,
-        duration_secs: dur.or(cand_dur),
-        artist: ar,
-        source_name: "酷狗在线 KRC".to_string(),
-        cache_version: LYRICS_CACHE_VERSION,
+    for (_, top) in ranked.iter().skip(candidate_pick.min(ranked.len() - 1)) {
+        let cand_dur = top["duration"]
+            .as_f64()
+            .filter(|&ms| ms > 5000.0)
+            .map(|ms| ms / 1000.0);
+        let id = top["id"].as_str().unwrap_or("");
+        let accesskey = top["accesskey"].as_str().unwrap_or("");
+        if id.is_empty() || accesskey.is_empty() {
+            continue;
+        }
+
+        let dl_path = format!(
+            "/download?ver=1&client=pc&id={}&accesskey={}&fmt=krc&charset=utf8",
+            url_encode(id),
+            url_encode(accesskey)
+        );
+        let Some(dl_json) = winhttp_request_timeout(
+            "lyrics.kugou.com",
+            80,
+            false,
+            "GET",
+            &dl_path,
+            "User-Agent: Mozilla/5.0\r\n",
+            None,
+            2200,
+        ) else {
+            continue;
+        };
+        let Ok(dl_val) = serde_json::from_str::<Value>(&dl_json) else {
+            continue;
+        };
+        let Some(content_b64) = dl_val["content"].as_str() else {
+            continue;
+        };
+        let Some(raw_bytes) = base64_decode(content_b64) else {
+            continue;
+        };
+        let Some(krc_text) = decrypt_krc(&raw_bytes) else {
+            continue;
+        };
+        let (lines, dur, ar) = parse_krc(&krc_text);
+        if lines.is_empty() {
+            continue;
+        }
+        if has_artist
+            && ar
+                .as_deref()
+                .is_some_and(|a| !a.trim().is_empty() && !artist_matches(artist, a))
+        {
+            continue;
+        }
+        return CachedLyrics {
+            lines,
+            duration_secs: dur.or(cand_dur),
+            artist: ar,
+            source_name: "酷狗在线 KRC".to_string(),
+            cache_version: LYRICS_CACHE_VERSION,
+        };
     }
+    CachedLyrics::default()
 }
 
 // ---------------------------------------------------------------------------
@@ -1195,7 +1819,6 @@ fn match_queue_entries(
     if target_title.is_empty() {
         return None;
     }
-    let target_artist = normalize_match_str(artist);
 
     let mut best: Option<(u64, f64, f64)> = None;
     for e in entries {
@@ -1214,13 +1837,11 @@ fn match_queue_entries(
         }
 
         let mut score = title_score;
-        if !target_artist.is_empty() {
-            let artist_match = e.artists.iter().any(|a| {
-                let na = normalize_match_str(a);
-                !na.is_empty() && (target_artist.contains(&na) || na.contains(&target_artist))
-            });
-            if artist_match {
+        if !artist.trim().is_empty() && !e.artists.is_empty() {
+            if artist_list_matches(artist, &e.artists) {
                 score += 45.0;
+            } else {
+                continue;
             }
         }
         if duration_secs > 5.0 && e.duration_secs > 5.0 {
@@ -1247,10 +1868,139 @@ fn normalize_match_str(s: &str) -> String {
             !c.is_whitespace()
                 && !matches!(
                     *c,
-                    '/' | '·' | '-' | '—' | '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】' | '\'' | '"' | '’'
+                    '/' | '·'
+                        | '-'
+                        | '—'
+                        | '('
+                        | ')'
+                        | '（'
+                        | '）'
+                        | '['
+                        | ']'
+                        | '【'
+                        | '】'
+                        | '\''
+                        | '"'
+                        | '’'
+                        | '.'
+                        | ','
+                        | '、'
+                        | '&'
+                        | ';'
+                        | '!'
+                        | '?'
+                        | ':'
+                        | '：'
                 )
         })
         .collect()
+}
+
+pub fn split_artist_tokens(raw: &str) -> Vec<String> {
+    let mut normalized = raw.replace(" feat. ", "/");
+    for pat in [" Feat. ", " FEAT. ", " ft. ", " Ft. ", " FT. ", " featuring ", " Featuring "] {
+        normalized = normalized.replace(pat, "/");
+    }
+    let mut tokens = Vec::new();
+    for part in normalized.split(['/', '、', ',', ';', '&', '×', '+']) {
+        let tok = normalize_match_str(part);
+        if !tok.is_empty() && !tokens.contains(&tok) {
+            tokens.push(tok);
+        }
+    }
+    tokens
+}
+
+pub fn artist_matches(target_artist: &str, candidate_artist: &str) -> bool {
+    let t_full = normalize_match_str(target_artist);
+    let c_full = normalize_match_str(candidate_artist);
+    if t_full.is_empty() || c_full.is_empty() {
+        return false;
+    }
+    if t_full == c_full {
+        return true;
+    }
+    let t_tokens = split_artist_tokens(target_artist);
+    let c_tokens = split_artist_tokens(candidate_artist);
+    for ta in &t_tokens {
+        for ca in &c_tokens {
+            if ta == ca {
+                return true;
+            }
+            if ta.chars().count() >= 2
+                && ca.chars().count() >= 2
+                && (ta.contains(ca) || ca.contains(ta))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn artist_list_matches(target_artist: &str, candidate_artists: &[String]) -> bool {
+    if candidate_artists
+        .iter()
+        .any(|a| artist_matches(target_artist, a))
+    {
+        return true;
+    }
+    if candidate_artists.len() > 1 {
+        let joined = candidate_artists.join(" / ");
+        return artist_matches(target_artist, &joined);
+    }
+    false
+}
+
+fn extract_lrc_header(raw: &str, prefix: &str) -> Option<String> {
+    let prefix_lower = prefix.to_ascii_lowercase();
+    for line in raw.lines().take(20) {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if inner.len() >= prefix_lower.len()
+                && inner[..prefix_lower.len()].eq_ignore_ascii_case(&prefix_lower)
+            {
+                let val = inner[prefix_lower.len()..].trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub const LYRIC_SOURCE_SLOTS: usize = 5;
+
+pub fn next_lyric_candidate_index(current: usize) -> usize {
+    (current + 1) % LYRIC_SOURCE_SLOTS
+}
+
+pub fn candidate_provider_hint(candidate_index: usize, lang: ResolvedLang) -> &'static str {
+    match candidate_index % LYRIC_SOURCE_SLOTS {
+        0 => tr(lang, "自动优选", "Auto"),
+        1 => tr(lang, "酷狗在线", "Kugou"),
+        2 => "LrcApi",
+        3 => "LRCLIB",
+        _ => tr(lang, "网易云在线", "NetEase"),
+    }
+}
+
+pub fn format_lyric_source_label(source_name: &str, lang: ResolvedLang) -> String {
+    if let Some(prefix) = source_name.strip_suffix(" · 纯音乐") {
+        return format!("{prefix} · {}", tr(lang, "纯音乐", "Instrumental"));
+    }
+    match source_name {
+        SMTC_LYRIC_SOURCE_NAME => tr(lang, "SMTC 自动歌词", "SMTC Live").to_string(),
+        NATIVE_APP_LYRIC_SOURCE_NAME => tr(lang, "自有软件", "Companion App").to_string(),
+        "网易云本地/精准匹配" => tr(lang, "网易云本地/精准匹配", "NetEase Exact").to_string(),
+        "网易云纯音乐" => tr(lang, "网易云纯音乐", "NetEase Instrumental").to_string(),
+        "网易云在线" => tr(lang, "网易云在线", "NetEase Online").to_string(),
+        "酷狗本地 KRC" => tr(lang, "酷狗本地 KRC", "Kugou Local KRC").to_string(),
+        "酷狗在线 KRC" => tr(lang, "酷狗在线 KRC", "Kugou Online KRC").to_string(),
+        "" => tr(lang, "未知来源", "Unknown").to_string(),
+        other => other.to_string(),
+    }
 }
 
 pub fn strip_title_decorations(title: &str) -> String {
@@ -1298,10 +2048,17 @@ fn split_artist_title(title: &str, artist: &str) -> (String, String) {
     (trimmed_t.to_string(), String::new())
 }
 
-fn fetch_netease_lyric_by_id(song_id: u64) -> Vec<LyricLine> {
+#[derive(Debug, Clone)]
+enum NeteaseLyricOutcome {
+    Found(Vec<LyricLine>),
+    Instrumental,
+    Empty,
+}
+
+fn fetch_netease_lyric_outcome_by_id(song_id: u64) -> NeteaseLyricOutcome {
     if let Some(local_lines) = try_load_netease_local_lyric(song_id) {
         if !local_lines.is_empty() {
-            return local_lines;
+            return NeteaseLyricOutcome::Found(local_lines);
         }
     }
     let lyric_path = format!("/api/song/lyric?id={song_id}&lv=1&tv=1&yv=1");
@@ -1316,9 +2073,9 @@ fn fetch_netease_lyric_by_id(song_id: u64) -> Vec<LyricLine> {
         None,
         3500,
     ) else {
-        return Vec::new();
+        return NeteaseLyricOutcome::Empty;
     };
-    parse_netease_lyric_json(&lyric_json)
+    parse_netease_lyric_outcome(&lyric_json)
 }
 
 fn fetch_netease_lyrics_online(
@@ -1338,7 +2095,7 @@ fn fetch_netease_lyrics_online(
 
     let target_title_norm = normalize_match_str(&clean_title);
     let target_base_norm = normalize_match_str(&strip_title_decorations(&clean_title));
-    let target_artist_norm = normalize_match_str(artist);
+    let has_artist = !artist.trim().is_empty();
 
     for (endpoint, artist_key, dur_key) in [
         ("/api/cloudsearch/pc", "ar", "dt"),
@@ -1379,6 +2136,7 @@ fn fetch_netease_lyrics_online(
             let title_score = if s_name == target_title_norm {
                 68.0
             } else if !target_base_norm.is_empty()
+                && !s_base.is_empty()
                 && (s_base == target_base_norm
                     || s_name.contains(&target_base_norm)
                     || target_base_norm.contains(&s_base))
@@ -1394,19 +2152,17 @@ fn fetch_netease_lyrics_online(
             let mut score = title_score;
             let mut primary_artist: Option<String> = None;
             if let Some(artists) = song[artist_key].as_array() {
-                primary_artist = artists
-                    .first()
-                    .and_then(|a| a["name"].as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                if !target_artist_norm.is_empty() {
-                    let matched_artist = artists.iter().any(|a| {
-                        let an = normalize_match_str(a["name"].as_str().unwrap_or(""));
-                        !an.is_empty()
-                            && (target_artist_norm.contains(&an) || an.contains(&target_artist_norm))
-                    });
-                    if matched_artist {
+                let cand_artists: Vec<String> = artists
+                    .iter()
+                    .filter_map(|a| a["name"].as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                primary_artist = cand_artists.first().cloned();
+                if has_artist && !cand_artists.is_empty() {
+                    if artist_list_matches(artist, &cand_artists) {
                         score += 45.0;
+                    } else {
+                        continue;
                     }
                 }
             }
@@ -1427,9 +2183,8 @@ fn fetch_netease_lyrics_online(
         }
 
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        if let Some(&(_, song_id, dur_s, ref ar)) = scored.get(candidate_pick) {
-            let lines = fetch_netease_lyric_by_id(song_id);
-            if !lines.is_empty() {
+        for &(_, song_id, dur_s, ref ar) in scored.iter().skip(candidate_pick) {
+            if let NeteaseLyricOutcome::Found(lines) = fetch_netease_lyric_outcome_by_id(song_id) {
                 return CachedLyrics {
                     lines,
                     duration_secs: (dur_s > 5.0).then_some(dur_s),
@@ -1519,6 +2274,8 @@ pub fn parse_netease_yrc(raw: &str) -> Vec<LyricLine> {
                             start_secs,
                             end_secs,
                             text: seg_text.to_string(),
+                            ruby: None,
+                            romaji: None,
                         });
                     }
                 }
@@ -1539,6 +2296,8 @@ pub fn parse_netease_yrc(raw: &str) -> Vec<LyricLine> {
             time_secs,
             text: clean_trimmed,
             translation: None,
+            ruby: None,
+            romaji: None,
             words,
         });
     }
@@ -1550,12 +2309,48 @@ pub fn parse_netease_yrc(raw: &str) -> Vec<LyricLine> {
     out
 }
 
-fn parse_netease_lyric_json(raw: &str) -> Vec<LyricLine> {
+pub(crate) fn is_instrumental_notice_line(text: &str) -> bool {
+    let t = text.trim();
+    let lower = t.to_ascii_lowercase();
+    t.contains("纯音乐")
+        || t.contains("无歌词")
+        || lower.contains("instrumental")
+        || lower.contains("no lyrics")
+}
+
+fn attach_aligned_romaji(lines: &mut [LyricLine], roma: &[(f64, String)], tolerance_secs: f64) {
+    if roma.is_empty() {
+        return;
+    }
+    for line in lines.iter_mut() {
+        if is_credit_line(&line.text) {
+            continue;
+        }
+        line.romaji = roma
+            .iter()
+            .filter(|(rt, _)| (*rt - line.time_secs).abs() <= tolerance_secs)
+            .min_by(|a, b| {
+                (a.0 - line.time_secs)
+                    .abs()
+                    .partial_cmp(&(b.0 - line.time_secs).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(_, rm)| rm.trim().to_string())
+            .filter(|rm| !rm.is_empty() && rm != &line.text);
+    }
+}
+
+fn parse_netease_lyric_outcome(raw: &str) -> NeteaseLyricOutcome {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return Vec::new();
+        return NeteaseLyricOutcome::Empty;
     };
+    let explicit_nolyric = val["nolyric"].as_bool() == Some(true)
+        || val["uncollected"].as_bool() == Some(true) && val["lrc"]["lyric"].as_str().unwrap_or("").trim().is_empty();
+
     let trans_raw = val["tlyric"]["lyric"].as_str().unwrap_or("");
     let trans = parse_lrc(trans_raw);
+    let roma_raw = val["romalrc"]["lyric"].as_str().unwrap_or("");
+    let roma = parse_lrc(roma_raw);
 
     let yrc_raw = val["yrc"]["lyric"].as_str().unwrap_or("");
     let mut yrc_lines = parse_netease_yrc(yrc_raw);
@@ -1574,15 +2369,46 @@ fn parse_netease_lyric_json(raw: &str) -> Vec<LyricLine> {
                     .map(|(_, tr)| tr.clone());
             }
         }
-        return yrc_lines;
+        attach_aligned_romaji(&mut yrc_lines, &roma, 0.25);
+        let only_credits_or_inst = yrc_lines
+            .iter()
+            .all(|l| is_credit_line(&l.text) || is_instrumental_notice_line(&l.text));
+        if only_credits_or_inst
+            && (yrc_lines.iter().any(|l| is_instrumental_notice_line(&l.text)) || explicit_nolyric)
+        {
+            return NeteaseLyricOutcome::Instrumental;
+        }
+        return NeteaseLyricOutcome::Found(yrc_lines);
     }
 
     let orig_raw = val["lrc"]["lyric"].as_str().unwrap_or("");
     let orig = parse_lrc(orig_raw);
     if orig.is_empty() {
-        return Vec::new();
+        return if val["nolyric"].as_bool() == Some(true) {
+            NeteaseLyricOutcome::Instrumental
+        } else {
+            NeteaseLyricOutcome::Empty
+        };
     }
-    merge_bilingual(&orig, &trans)
+    let mut merged = merge_bilingual(&orig, &trans);
+    attach_aligned_romaji(&mut merged, &roma, 0.20);
+    let only_credits_or_inst = merged
+        .iter()
+        .all(|l| is_credit_line(&l.text) || is_instrumental_notice_line(&l.text));
+    if only_credits_or_inst
+        && (merged.iter().any(|l| is_instrumental_notice_line(&l.text))
+            || val["nolyric"].as_bool() == Some(true))
+    {
+        return NeteaseLyricOutcome::Instrumental;
+    }
+    NeteaseLyricOutcome::Found(merged)
+}
+
+fn parse_netease_lyric_json(raw: &str) -> Vec<LyricLine> {
+    match parse_netease_lyric_outcome(raw) {
+        NeteaseLyricOutcome::Found(lines) => lines,
+        NeteaseLyricOutcome::Instrumental | NeteaseLyricOutcome::Empty => Vec::new(),
+    }
 }
 
 fn fetch_lrcapi_lyrics(title: &str, artist: &str) -> CachedLyrics {
@@ -1608,6 +2434,20 @@ fn fetch_lrcapi_lyrics(title: &str, artist: &str) -> CachedLyrics {
     ) else {
         return CachedLyrics::default();
     };
+    if !artist.trim().is_empty() {
+        if let Some(lrc_ar) = extract_lrc_header(&lrc_raw, "ar:") {
+            if !artist_matches(artist, &lrc_ar) {
+                return CachedLyrics::default();
+            }
+        }
+    }
+    if let Some(lrc_ti) = extract_lrc_header(&lrc_raw, "ti:") {
+        let lti = normalize_match_str(&strip_title_decorations(&lrc_ti));
+        let tbase = normalize_match_str(&strip_title_decorations(&clean_title));
+        if !lti.is_empty() && !tbase.is_empty() && !lti.contains(&tbase) && !tbase.contains(&lti) {
+            return CachedLyrics::default();
+        }
+    }
     let lower_title = title.to_ascii_lowercase();
     let lower_lrc = lrc_raw.to_ascii_lowercase();
     if !lower_title.contains("0.8x")
@@ -1621,10 +2461,11 @@ fn fetch_lrcapi_lyrics(title: &str, artist: &str) -> CachedLyrics {
         return CachedLyrics::default();
     }
     let lines = merge_bilingual(&parsed, &[]);
+    let lrc_ar = extract_lrc_header(&lrc_raw, "ar:");
     CachedLyrics {
         lines,
         duration_secs: None,
-        artist: (!artist.trim().is_empty()).then(|| artist.trim().to_string()),
+        artist: lrc_ar.or_else(|| (!artist.trim().is_empty()).then(|| artist.trim().to_string())),
         source_name: "LrcApi".to_string(),
         cache_version: LYRICS_CACHE_VERSION,
     }
@@ -1653,13 +2494,28 @@ fn fetch_lrclib_lyrics(title: &str, artist: &str, duration_secs: f64) -> CachedL
     let Some(items) = arr.as_array() else {
         return CachedLyrics::default();
     };
+    let has_artist = !artist.trim().is_empty();
 
     for item in items {
+        if item["instrumental"].as_bool() == Some(true) {
+            continue;
+        }
         let track_norm = normalize_match_str(item["trackName"].as_str().unwrap_or(""));
         if track_norm.is_empty()
             || (!track_norm.contains(&target_title_norm) && !target_title_norm.contains(&track_norm))
         {
             continue;
+        }
+        let ar = item["artistName"]
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if has_artist {
+            if let Some(ref item_ar) = ar {
+                if !artist_matches(artist, item_ar) {
+                    continue;
+                }
+            }
         }
         let dur = item["duration"].as_f64().unwrap_or(0.0);
         if duration_secs > 5.0 && dur > 5.0 && (dur - duration_secs).abs() > 5.0 {
@@ -1668,10 +2524,6 @@ fn fetch_lrclib_lyrics(title: &str, artist: &str, duration_secs: f64) -> CachedL
         if let Some(synced) = item["syncedLyrics"].as_str() {
             let orig = parse_lrc(synced);
             if !orig.is_empty() {
-                let ar = item["artistName"]
-                    .as_str()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
                 return CachedLyrics {
                     lines: merge_bilingual(&orig, &[]),
                     duration_secs: (dur > 5.0).then_some(dur),
@@ -1757,7 +2609,7 @@ fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
     Some(mins * 60.0 + secs)
 }
 
-fn is_credit_line(text: &str) -> bool {
+pub(crate) fn is_credit_line(text: &str) -> bool {
     let t = text.trim();
     let lower = t.to_ascii_lowercase();
     t.starts_with("作词")
@@ -1793,6 +2645,8 @@ pub fn merge_bilingual(orig: &[(f64, String)], trans: &[(f64, String)]) -> Vec<L
                 time_secs: *t,
                 text: text.clone(),
                 translation: matched_trans,
+                ruby: None,
+                romaji: None,
                 words: Vec::new(),
             }
         })
@@ -1824,18 +2678,19 @@ pub fn find_active_lyric(lines: &[LyricLine], pos_secs: f64) -> Option<ActiveLyr
     let progress = ((pos - cur.time_secs) / dur).clamp(0.0, 1.0) as f32;
 
     let karaoke_char_progress = if !cur.words.is_empty() {
-        let total_u16: usize = cur.words.iter().map(|w| w.text.encode_utf16().count()).sum();
-        if total_u16 > 0 {
-            let mut sung = 0.0f64;
-            for w in &cur.words {
-                let wu = w.text.encode_utf16().count() as f64;
-                if pos >= w.end_secs {
-                    sung += wu;
-                } else if pos > w.start_secs {
-                    let wdur = (w.end_secs - w.start_secs).max(0.05);
-                    sung += wu * ((pos - w.start_secs) / wdur).clamp(0.0, 1.0);
-                }
+        let mut total_u16 = 0usize;
+        let mut sung = 0.0f64;
+        for w in &cur.words {
+            let wu_usize = w.text.encode_utf16().count();
+            total_u16 += wu_usize;
+            if pos >= w.end_secs {
+                sung += wu_usize as f64;
+            } else if pos > w.start_secs {
+                let wdur = (w.end_secs - w.start_secs).max(0.05);
+                sung += (wu_usize as f64) * ((pos - w.start_secs) / wdur).clamp(0.0, 1.0);
             }
+        }
+        if total_u16 > 0 {
             (sung / total_u16 as f64).clamp(0.0, 1.0) as f32
         } else {
             progress
@@ -1847,6 +2702,8 @@ pub fn find_active_lyric(lines: &[LyricLine], pos_secs: f64) -> Option<ActiveLyr
     Some(ActiveLyric {
         text: cur.text.clone(),
         translation: cur.translation.clone(),
+        ruby: cur.ruby.clone(),
+        romaji: cur.romaji.clone(),
         progress,
         karaoke_char_progress,
         line_index: cur_idx,
@@ -2076,21 +2933,29 @@ mod tests {
             time_secs: 10.0,
             text: "ABCD".to_string(),
             translation: None,
+            ruby: Some("えーびー".to_string()),
+            romaji: Some("a b c d".to_string()),
             words: vec![
                 LyricWord {
                     start_secs: 10.0,
                     end_secs: 11.0,
                     text: "AB".to_string(),
+                    ruby: None,
+                    romaji: None,
                 },
                 LyricWord {
                     start_secs: 12.0,
                     end_secs: 14.0,
                     text: "CD".to_string(),
+                    ruby: None,
+                    romaji: None,
                 },
             ],
         }];
         let active_mid = find_active_lyric(&lines, 11.5).expect("paused between AB and CD");
         assert!((active_mid.karaoke_char_progress - 0.5).abs() < 0.02);
+        assert_eq!(active_mid.ruby.as_deref(), Some("えーびー"));
+        assert_eq!(active_mid.romaji.as_deref(), Some("a b c d"));
         let active_end = find_active_lyric(&lines, 13.0).expect("halfway into CD");
         assert!((active_end.karaoke_char_progress - 0.75).abs() < 0.02);
     }
@@ -2138,12 +3003,16 @@ mod tests {
                 time_secs: 10.0,
                 text: "Line 1".to_string(),
                 translation: None,
+                ruby: None,
+                romaji: None,
                 words: Vec::new(),
             },
             LyricLine {
                 time_secs: 14.0,
                 text: "Line 2".to_string(),
                 translation: Some("第二行".to_string()),
+                ruby: None,
+                romaji: None,
                 words: Vec::new(),
             },
         ];
@@ -2200,5 +3069,302 @@ mod tests {
             Some(112.0)
         );
         assert_eq!(merge_resolved_duration(None, None, Some(180.0)), Some(180.0));
+    }
+
+    #[test]
+    fn artist_matches_handles_multi_artist_punctuation_and_rejects_mismatch() {
+        assert!(artist_matches("shameless. / Viznode", "shameless"));
+        assert!(artist_matches("shameless. / Viznode", "Viznode feat. Guest"));
+        assert!(artist_matches("Guiano / 理芽", "Guiano、理芽"));
+        assert!(!artist_matches("shameless. / Viznode", "TWICE"));
+        assert!(!artist_matches("HOYO-MiX", "周杰伦"));
+    }
+
+    #[test]
+    fn match_queue_entries_rejects_same_title_different_artist() {
+        let entries = vec![QueueTrackEntry {
+            id: 999999,
+            name: "windflower".to_string(),
+            artists: vec!["Other Singer".to_string()],
+            duration_secs: 200.0,
+        }];
+        assert_eq!(
+            match_queue_entries(&entries, "windflower", "shameless. / Viznode", 190.0),
+            None
+        );
+
+        let mixed = vec![
+            QueueTrackEntry {
+                id: 1,
+                name: "windflower".to_string(),
+                artists: vec!["Other Singer".to_string()],
+                duration_secs: 200.0,
+            },
+            QueueTrackEntry {
+                id: 2,
+                name: "windflower".to_string(),
+                artists: vec!["shameless.".to_string(), "Viznode".to_string()],
+                duration_secs: 185.0,
+            },
+        ];
+        assert_eq!(
+            match_queue_entries(&mixed, "windflower", "shameless. / Viznode", 185.0),
+            Some((2, 185.0))
+        );
+    }
+
+    #[test]
+    fn parse_netease_lyric_outcome_detects_nolyric_instrumental() {
+        assert!(matches!(
+            parse_netease_lyric_outcome(r#"{"nolyric":true,"lrc":{"lyric":""}}"#),
+            NeteaseLyricOutcome::Instrumental
+        ));
+        assert!(matches!(
+            parse_netease_lyric_outcome(
+                r#"{"lrc":{"lyric":"[00:00.00] 作曲 : Rafael Morales\n[00:01.00]纯音乐，请欣赏\n"}}"#
+            ),
+            NeteaseLyricOutcome::Instrumental
+        ));
+    }
+
+    #[test]
+    fn lrc_header_extraction_and_source_label_formatting() {
+        let raw = "[ti:windflower]\n[ar:shameless. / Viznode]\n[00:10.00]Hello\n";
+        assert_eq!(
+            extract_lrc_header(raw, "ar:").as_deref(),
+            Some("shameless. / Viznode")
+        );
+        assert_eq!(extract_lrc_header(raw, "ti:").as_deref(), Some("windflower"));
+        assert_eq!(candidate_provider_hint(0, ResolvedLang::Zh), "自动优选");
+        assert_eq!(candidate_provider_hint(1, ResolvedLang::Zh), "酷狗在线");
+        assert_eq!(candidate_provider_hint(2, ResolvedLang::Zh), "LrcApi");
+        assert_eq!(candidate_provider_hint(3, ResolvedLang::Zh), "LRCLIB");
+        assert_eq!(candidate_provider_hint(4, ResolvedLang::Zh), "网易云在线");
+        assert_eq!(next_lyric_candidate_index(0), 1);
+        assert_eq!(next_lyric_candidate_index(3), 4);
+        assert_eq!(next_lyric_candidate_index(4), 0);
+        assert_eq!(
+            format_lyric_source_label("网易云纯音乐", ResolvedLang::En),
+            "NetEase Instrumental"
+        );
+        assert_eq!(
+            format_lyric_source_label(SMTC_LYRIC_SOURCE_NAME, ResolvedLang::En),
+            "SMTC Live"
+        );
+        assert_eq!(
+            format_lyric_source_label(NATIVE_APP_LYRIC_SOURCE_NAME, ResolvedLang::En),
+            "Companion App"
+        );
+    }
+
+    #[test]
+    fn parse_smtc_lyric_text_strips_notes_splits_bilingual_and_ignores_placeholders() {
+        let single = parse_smtc_lyric_text("  ♪ 沈むように溶けてゆくように  ").expect("single");
+        assert_eq!(single.text, "沈むように溶けてゆくように");
+        assert!(single.translation.is_none());
+
+        let bilingual =
+            parse_smtc_lyric_text("♪ 桜の匂いがします\r\n樱花散发着香气").expect("bilingual");
+        assert_eq!(bilingual.text, "桜の匂いがします");
+        assert_eq!(bilingual.translation.as_deref(), Some("樱花散发着香气"));
+
+        assert!(parse_smtc_lyric_text("   ").is_none());
+        assert!(parse_smtc_lyric_text("♪").is_none());
+        assert!(parse_smtc_lyric_text("...").is_none());
+        assert!(parse_smtc_lyric_text("———").is_none());
+    }
+
+    #[test]
+    fn arbiter_prioritizes_native_over_smtc_over_external_and_blocks_interlude_fighting() {
+        let mut arbiter = LyricSourceArbiter::default();
+        let t0 = Instant::now();
+        let ext = || {
+            Some(ActiveLyric {
+                text: "External Line".to_string(),
+                translation: None,
+                ruby: None,
+                romaji: None,
+                progress: 0.4,
+                karaoke_char_progress: 0.4,
+                line_index: 1,
+            })
+        };
+        let smtc_line = LiveLyricLine {
+            text: "SMTC Line 1".to_string(),
+            translation: Some("SMTC 翻译".to_string()),
+            ruby: None,
+            romaji: None,
+            progress: None,
+            karaoke_progress: None,
+        };
+
+        // 1. Track starts with only ExternalFetched available
+        let r1 = arbiter.resolve(
+            "app||Song||Artist",
+            0,
+            None,
+            false,
+            None,
+            ext(),
+            "网易云在线",
+            5.0,
+            true,
+            t0,
+        );
+        assert_eq!(r1.tier, Some(LyricSourceTier::ExternalFetched));
+        assert_eq!(r1.active.as_ref().unwrap().text, "External Line");
+
+        // 2. SMTC pushes a live lyric -> immediately promotes and locks SmtcLive
+        let r2 = arbiter.resolve(
+            "app||Song||Artist",
+            0,
+            None,
+            true,
+            Some(&smtc_line),
+            ext(),
+            "网易云在线",
+            10.0,
+            true,
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(r2.tier, Some(LyricSourceTier::SmtcLive));
+        assert_eq!(r2.source_name, SMTC_LYRIC_SOURCE_NAME);
+        assert_eq!(r2.active.as_ref().unwrap().text, "SMTC Line 1");
+
+        // 3. Interlude: SMTC clears line temporarily -> MUST NOT fall back to ExternalFetched!
+        let r3 = arbiter.resolve(
+            "app||Song||Artist",
+            0,
+            None,
+            true,
+            None,
+            ext(),
+            "网易云在线",
+            14.0,
+            true,
+            t0 + Duration::from_secs(4),
+        );
+        assert_eq!(r3.tier, Some(LyricSourceTier::SmtcLive));
+        assert!(r3.active.is_none());
+
+        // 4. Own companion software connects -> overrides SMTC immediately (highest priority)
+        let native_feed = NativeAppLyricFeed {
+            active: true,
+            track_key: String::new(),
+            source_name: "MyOwnPlayer".to_string(),
+            lines: Vec::new(),
+            live_line: Some(LiveLyricLine {
+                text: "Native Highest Line".to_string(),
+                translation: None,
+                ruby: None,
+                romaji: None,
+                progress: Some(0.75),
+                karaoke_progress: Some(0.8),
+            }),
+            updated_at: t0 + Duration::from_secs(5),
+            ttl: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let r4 = arbiter.resolve(
+            "app||Song||Artist",
+            0,
+            Some(&native_feed),
+            true,
+            Some(&smtc_line),
+            ext(),
+            "网易云在线",
+            15.0,
+            true,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(r4.tier, Some(LyricSourceTier::NativeApp));
+        assert_eq!(r4.source_name, "MyOwnPlayer");
+        assert_eq!(r4.active.as_ref().unwrap().text, "Native Highest Line");
+        assert!((r4.active.as_ref().unwrap().karaoke_char_progress - 0.8).abs() < 0.01);
+
+        // 5. Own software TTL expires -> cleanly falls back to SMTC (not ExternalFetched)
+        let r5 = arbiter.resolve(
+            "app||Song||Artist",
+            0,
+            Some(&native_feed),
+            true,
+            Some(&smtc_line),
+            ext(),
+            "网易云在线",
+            32.0,
+            true,
+            t0 + Duration::from_secs(20),
+        );
+        assert_eq!(r5.tier, Some(LyricSourceTier::SmtcLive));
+        assert_eq!(r5.active.as_ref().unwrap().text, "SMTC Line 1");
+
+        // 6. User manually clicks Reload/Alt (slot 1) -> yields to ExternalFetched
+        let r6 = arbiter.resolve(
+            "app||Song||Artist",
+            1,
+            None,
+            true,
+            Some(&smtc_line),
+            ext(),
+            "酷狗在线 KRC",
+            33.0,
+            true,
+            t0 + Duration::from_secs(21),
+        );
+        assert_eq!(r6.tier, Some(LyricSourceTier::ExternalFetched));
+        assert_eq!(r6.active.as_ref().unwrap().text, "External Line");
+
+        // 7. New track resets sticky lock -> ExternalFetched works cleanly when new track has no SMTC lyrics
+        let r7 = arbiter.resolve(
+            "app||NextSong||Artist",
+            0,
+            None,
+            false,
+            None,
+            ext(),
+            "网易云在线",
+            5.0,
+            true,
+            t0 + Duration::from_secs(25),
+        );
+        assert_eq!(r7.tier, Some(LyricSourceTier::ExternalFetched));
+        assert_eq!(r7.active.as_ref().unwrap().text, "External Line");
+    }
+
+    #[test]
+    fn netease_romalrc_and_inline_phonetic_formatting() {
+        let json = r#"{
+            "lrc":{"lyric":"[00:10.00]桜の匂いがします\n"},
+            "tlyric":{"lyric":"[00:10.00]樱花散发着香气\n"},
+            "romalrc":{"lyric":"[00:10.00]sakura no nioi ga shimasu\n"}
+        }"#;
+        let NeteaseLyricOutcome::Found(lines) = parse_netease_lyric_outcome(json) else {
+            panic!("expected Found");
+        };
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].translation.as_deref(), Some("樱花散发着香气"));
+        assert_eq!(lines[0].romaji.as_deref(), Some("sakura no nioi ga shimasu"));
+        assert_eq!(
+            format_inline_lyric(
+                &lines[0].text,
+                lines[0].romaji.as_deref(),
+                lines[0].translation.as_deref(),
+                true
+            ),
+            "桜の匂いがします (sakura no nioi ga shimasu)  ·  樱花散发着香气"
+        );
+        assert_eq!(
+            format_inline_lyric(
+                &lines[0].text,
+                lines[0].romaji.as_deref(),
+                lines[0].translation.as_deref(),
+                false
+            ),
+            "桜の匂いがします  ·  sakura no nioi ga shimasu"
+        );
+        assert_eq!(
+            format_lyric_source_label("FurinaNCM · 纯音乐", ResolvedLang::En),
+            "FurinaNCM · Instrumental"
+        );
     }
 }

@@ -1,4 +1,6 @@
-use crate::config::{ColorTheme, DockAlignment, LayoutMode, LyricsMode, OpticalStyle};
+use crate::config::{
+    ColorTheme, DockAlignment, LayoutMode, LyricsMode, OpticalStyle, SpectrumAlgorithm,
+};
 use crate::i18n::{tr, ResolvedLang};
 use crate::ui::RectF;
 use std::cell::RefCell;
@@ -22,11 +24,17 @@ pub enum MenuHit {
     ToggleSpectrum,
     ToggleMirror,
     ToggleWindowPulse,
+    SpectrumAlgorithm(SpectrumAlgorithm),
     SensitivityDelta(i32),
     SensitivityReset,
+    SpectrumMinFreqDelta(i32),
+    SpectrumMinFreqReset,
+    SpectrumMaxFreqDelta(i32),
+    SpectrumMaxFreqReset,
     Theme(ColorTheme),
     Lyrics(LyricsMode),
     ToggleTranslation,
+    CyclePhonetics,
     ReloadLyrics,
     LyricOffsetDelta(i32),
     LyricOffsetReset,
@@ -39,10 +47,10 @@ pub enum MenuHit {
     CycleMonitor,
     CycleLanguage,
     ToggleHideFullscreen,
-    ToggleDrawer,
     ResetOffset,
     ToggleAutoStart,
     CheckUpdate,
+    ToggleAdvanced,
     Exit,
 }
 
@@ -67,13 +75,15 @@ pub struct MenuLayout {
     pub header_rect: RectF,
     pub sections: Vec<MenuSectionLabel>,
     pub chips: Vec<MenuChip>,
-    pub sensitivity_label_rect: RectF,
-    pub offset_label_rect: RectF,
-    pub bg_opacity_label_rect: RectF,
+    pub sensitivity_label_rect: Option<RectF>,
+    pub min_freq_label_rect: Option<RectF>,
+    pub max_freq_label_rect: Option<RectF>,
+    pub offset_label_rect: Option<RectF>,
+    pub bg_opacity_label_rect: Option<RectF>,
     pub dividers: Vec<f32>,
 }
 
-pub fn compute_menu_layout(dpi_scale: f32, lang: ResolvedLang) -> MenuLayout {
+pub fn compute_menu_layout(dpi_scale: f32, lang: ResolvedLang, expanded: bool) -> MenuLayout {
     let s = dpi_scale.max(1.0);
     let margin = 4.0 * s;
     let pad_x = 12.0 * s;
@@ -109,8 +119,8 @@ pub fn compute_menu_layout(dpi_scale: f32, lang: ResolvedLang) -> MenuLayout {
     let btns_total_w = small_btn_w * 3.0 + small_gap * 2.0;
     let bx0 = inner_x1 - btns_total_w;
 
-    // 1. Layout Mode (3 columns)
-    push_section(&mut y, &mut sections, tr(lang, "布局模式", "Layout Mode"));
+    // 1. Core Section: Layout Mode & Lyrics (3 + 3 + 3 chips)
+    push_section(&mut y, &mut sections, tr(lang, "布局 & 歌词", "Layout & Lyrics"));
     for (i, mode) in [
         LayoutMode::Standard,
         LayoutMode::OpticalFocus,
@@ -126,109 +136,8 @@ pub fn compute_menu_layout(dpi_scale: f32, lang: ResolvedLang) -> MenuLayout {
             hit: MenuHit::Mode(mode),
         });
     }
-    y += row_h + 7.0 * s;
+    y += row_h + 4.0 * s;
 
-    // 2. Optical Spectrum Styles (2 rows x 3 cols = 6 styles) + Mirror & Sensitivity row
-    push_section(
-        &mut y,
-        &mut sections,
-        tr(lang, "光学频谱 & 细节", "Optical Spectrum & Detail"),
-    );
-    let styles = [
-        OpticalStyle::PrismBars,
-        OpticalStyle::AuroraWave,
-        OpticalStyle::OpticalFilaments,
-        OpticalStyle::StardustMatrix,
-        OpticalStyle::LiquidGlassWave,
-        OpticalStyle::PulseLine,
-    ];
-    for (i, st) in styles.into_iter().enumerate() {
-        let col = (i % 3) as f32;
-        let row = (i / 3) as f32;
-        let x0 = inner_x0 + col * (col3_w + gap);
-        let y0 = y + row * (row_h + 4.0 * s);
-        chips.push(MenuChip {
-            rect: RectF::new(x0, y0, x0 + col3_w, y0 + row_h),
-            label: st.label_i18n(lang),
-            hit: MenuHit::Style(st),
-        });
-    }
-    y += row_h * 2.0 + 4.0 * s + 5.0 * s;
-
-    // Row 1: [频谱开关] [镜面倒影] [窗口闪动]
-    for (i, (label, hit)) in [
-        (tr(lang, "频谱开关", "Spectrum"), MenuHit::ToggleSpectrum),
-        (tr(lang, "镜面倒影", "Reflection"), MenuHit::ToggleMirror),
-        (tr(lang, "窗口闪动", "Beat Pulse"), MenuHit::ToggleWindowPulse),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let x0 = inner_x0 + i as f32 * (col3_w + gap);
-        chips.push(MenuChip {
-            rect: RectF::new(x0, y, x0 + col3_w, y + compact_h),
-            label,
-            hit,
-        });
-    }
-    y += compact_h + 4.0 * s;
-
-    // Row 2: [灵敏度 label] [-][1.0x][+]
-    let sensitivity_label_rect = RectF::new(inner_x0, y, bx0 - 6.0 * s, y + compact_h);
-    for (i, (label, hit)) in [
-        ("-", MenuHit::SensitivityDelta(-15)),
-        ("1.0x", MenuHit::SensitivityReset),
-        ("+", MenuHit::SensitivityDelta(15)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let x0 = bx0 + i as f32 * (small_btn_w + small_gap);
-        chips.push(MenuChip {
-            rect: RectF::new(x0, y, x0 + small_btn_w, y + compact_h),
-            label,
-            hit,
-        });
-    }
-    y += compact_h + 7.0 * s;
-
-    // 3. Color Theme (2x2 grid)
-    push_section(
-        &mut y,
-        &mut sections,
-        tr(lang, "光学配色主题", "Optical Palette"),
-    );
-    let themes = [
-        (tr(lang, "封面取色", "Auto Album"), ColorTheme::AutoAlbum),
-        (
-            tr(lang, "星夜流金", "Starlight Gold"),
-            ColorTheme::StarlightGold,
-        ),
-        (
-            tr(lang, "极光棱镜", "Aurora Prism"),
-            ColorTheme::AuroraPrism,
-        ),
-        (tr(lang, "琥珀暖光", "Amber Glass"), ColorTheme::AmberGlass),
-    ];
-    for (i, (label, theme)) in themes.into_iter().enumerate() {
-        let col = (i % 2) as f32;
-        let row = (i / 2) as f32;
-        let x0 = inner_x0 + col * (col2_w + gap);
-        let y0 = y + row * (row_h + 4.0 * s);
-        chips.push(MenuChip {
-            rect: RectF::new(x0, y0, x0 + col2_w, y0 + row_h),
-            label,
-            hit: MenuHit::Theme(theme),
-        });
-    }
-    y += row_h * 2.0 + 4.0 * s + 7.0 * s;
-
-    // 4. Lyrics Mode (3 cols + 2-col translation/reload + offset row)
-    push_section(
-        &mut y,
-        &mut sections,
-        tr(lang, "歌词显示 (逐字卡拉OK)", "Lyrics (Word Karaoke)"),
-    );
     for (i, (label, lmode)) in [
         (tr(lang, "不显示", "Off"), LyricsMode::Off),
         (tr(lang, "任务栏内", "Inline"), LyricsMode::InlineSubtitle),
@@ -251,42 +160,29 @@ pub fn compute_menu_layout(dpi_scale: f32, lang: ResolvedLang) -> MenuLayout {
 
     for (i, (label, hit)) in [
         (tr(lang, "双语翻译", "Translation"), MenuHit::ToggleTranslation),
+        (tr(lang, "注音自动", "Ruby Auto"), MenuHit::CyclePhonetics),
         (tr(lang, "重载 / 换源", "Reload / Alt"), MenuHit::ReloadLyrics),
     ]
     .into_iter()
     .enumerate()
     {
-        let x0 = inner_x0 + i as f32 * (col2_w + gap);
+        let x0 = inner_x0 + i as f32 * (col3_w + gap);
         chips.push(MenuChip {
-            rect: RectF::new(x0, y, x0 + col2_w, y + row_h),
+            rect: RectF::new(x0, y, x0 + col3_w, y + row_h),
             label,
             hit,
         });
     }
-    y += row_h + 4.0 * s;
+    y += row_h + 7.0 * s;
 
-    let offset_label_rect = RectF::new(inner_x0, y, bx0 - 6.0 * s, y + compact_h);
+    // 2. Core Section: Visuals & Background (3 + 3 + 2 chips)
+    push_section(
+        &mut y,
+        &mut sections,
+        tr(lang, "视觉 & 背景", "Visuals & Background"),
+    );
     for (i, (label, hit)) in [
-        ("-0.5s", MenuHit::LyricOffsetDelta(-500)),
-        ("0.0s", MenuHit::LyricOffsetReset),
-        ("+0.5s", MenuHit::LyricOffsetDelta(500)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let x0 = bx0 + i as f32 * (small_btn_w + small_gap);
-        chips.push(MenuChip {
-            rect: RectF::new(x0, y, x0 + small_btn_w, y + compact_h),
-            label,
-            hit,
-        });
-    }
-    y += compact_h + 7.0 * s;
-
-    // 5. Custom Background (3 cols + opacity row)
-    push_section(&mut y, &mut sections, tr(lang, "自定义背景", "Background"));
-    for (i, (label, hit)) in [
-        (tr(lang, "关闭", "Off"), MenuHit::BgOff),
+        (tr(lang, "关闭背景", "Bg Off"), MenuHit::BgOff),
         (tr(lang, "示例图", "Sample"), MenuHit::BgSample),
         (tr(lang, "选图片...", "Browse..."), MenuHit::BgPickFile),
     ]
@@ -302,50 +198,29 @@ pub fn compute_menu_layout(dpi_scale: f32, lang: ResolvedLang) -> MenuLayout {
     }
     y += row_h + 4.0 * s;
 
-    let bg_opacity_label_rect = RectF::new(inner_x0, y, bx0 - 6.0 * s, y + compact_h);
     for (i, (label, hit)) in [
-        ("-10%", MenuHit::BgOpacityDelta(-10)),
-        (tr(lang, "默认", "Default"), MenuHit::BgOpacityReset),
-        ("+10%", MenuHit::BgOpacityDelta(10)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let x0 = bx0 + i as f32 * (small_btn_w + small_gap);
-        chips.push(MenuChip {
-            rect: RectF::new(x0, y, x0 + small_btn_w, y + compact_h),
-            label,
-            hit,
-        });
-    }
-    y += compact_h + 7.0 * s;
-
-    // 6. Taskbar Docking & Language (3 dock chips + 2 monitor/language chips)
-    push_section(
-        &mut y,
-        &mut sections,
-        tr(lang, "任务栏停靠 & 语言", "Taskbar & Language"),
-    );
-    for (i, dock) in [
-        DockAlignment::Auto,
-        DockAlignment::LeftBlank,
-        DockAlignment::RightBlank,
+        (tr(lang, "频谱开关", "Spectrum"), MenuHit::ToggleSpectrum),
+        (tr(lang, "镜面倒影", "Reflection"), MenuHit::ToggleMirror),
+        (tr(lang, "窗口闪动", "Beat Pulse"), MenuHit::ToggleWindowPulse),
     ]
     .into_iter()
     .enumerate()
     {
         let x0 = inner_x0 + i as f32 * (col3_w + gap);
         chips.push(MenuChip {
-            rect: RectF::new(x0, y, x0 + col3_w, y + row_h),
-            label: dock.label_i18n(lang),
-            hit: MenuHit::Dock(dock),
+            rect: RectF::new(x0, y, x0 + col3_w, y + compact_h),
+            label,
+            hit,
         });
     }
-    y += row_h + 4.0 * s;
+    y += compact_h + 4.0 * s;
 
     for (i, (label, hit)) in [
-        (tr(lang, "屏幕切换", "Display"), MenuHit::CycleMonitor),
-        (tr(lang, "语言切换", "Language"), MenuHit::CycleLanguage),
+        (
+            tr(lang, "全屏 / 游戏免打扰", "Fullscreen DND"),
+            MenuHit::ToggleHideFullscreen,
+        ),
+        (tr(lang, "开机自启", "Autostart"), MenuHit::ToggleAutoStart),
     ]
     .into_iter()
     .enumerate()
@@ -357,46 +232,230 @@ pub fn compute_menu_layout(dpi_scale: f32, lang: ResolvedLang) -> MenuLayout {
             hit,
         });
     }
-    y += row_h + 4.0 * s;
-
-    chips.push(MenuChip {
-        rect: RectF::new(inner_x0, y, inner_x1, y + row_h),
-        label: tr(lang, "全屏 / 游戏免打扰", "Hide in Fullscreen / Games"),
-        hit: MenuHit::ToggleHideFullscreen,
-    });
     y += row_h + 7.0 * s;
 
-    // Divider 1
-    dividers.push(y);
-    y += 6.0 * s;
+    // 3. Optional Expandable Advanced Section (styles, themes, fine tuning, docking & system)
+    let mut sensitivity_label_rect = None;
+    let mut min_freq_label_rect = None;
+    let mut max_freq_label_rect = None;
+    let mut offset_label_rect = None;
+    let mut bg_opacity_label_rect = None;
 
-    // 7. Compact 2x2 action grid
-    for row_items in [
-        [
-            (tr(lang, "音源抽屉", "Sources"), MenuHit::ToggleDrawer),
-            (tr(lang, "复位位置", "Reset Pos"), MenuHit::ResetOffset),
-        ],
-        [
-            (tr(lang, "开机自启", "Autostart"), MenuHit::ToggleAutoStart),
-            (tr(lang, "检查更新", "Updates"), MenuHit::CheckUpdate),
-        ],
-    ] {
-        for (i, (label, hit)) in row_items.into_iter().enumerate() {
-            let x0 = inner_x0 + i as f32 * (col2_w + gap);
+    if expanded {
+        dividers.push(y);
+        y += 6.0 * s;
+
+        push_section(
+            &mut y,
+            &mut sections,
+            tr(lang, "频谱样式 & 配色", "Spectrum Styles & Palette"),
+        );
+        let styles = OpticalStyle::all();
+        for (i, st) in styles.into_iter().enumerate() {
+            let col = (i % 3) as f32;
+            let row = (i / 3) as f32;
+            let x0 = inner_x0 + col * (col3_w + gap);
+            let y0 = y + row * (row_h + 4.0 * s);
             chips.push(MenuChip {
-                rect: RectF::new(x0, y, x0 + col2_w, y + row_h),
+                rect: RectF::new(x0, y0, x0 + col3_w, y0 + row_h),
+                label: st.label_i18n(lang),
+                hit: MenuHit::Style(st),
+            });
+        }
+        y += row_h * 3.0 + 4.0 * s * 2.0 + 5.0 * s;
+
+        let themes = [
+            (tr(lang, "封面取色", "Auto Album"), ColorTheme::AutoAlbum),
+            (
+                tr(lang, "星夜流金", "Starlight Gold"),
+                ColorTheme::StarlightGold,
+            ),
+            (
+                tr(lang, "极光棱镜", "Aurora Prism"),
+                ColorTheme::AuroraPrism,
+            ),
+            (tr(lang, "琥珀暖光", "Amber Glass"), ColorTheme::AmberGlass),
+        ];
+        for (i, (label, theme)) in themes.into_iter().enumerate() {
+            let col = (i % 2) as f32;
+            let row = (i / 2) as f32;
+            let x0 = inner_x0 + col * (col2_w + gap);
+            let y0 = y + row * (row_h + 4.0 * s);
+            chips.push(MenuChip {
+                rect: RectF::new(x0, y0, x0 + col2_w, y0 + row_h),
+                label,
+                hit: MenuHit::Theme(theme),
+            });
+        }
+        y += row_h * 2.0 + 4.0 * s + 7.0 * s;
+
+        push_section(
+            &mut y,
+            &mut sections,
+            tr(lang, "微调 & 系统", "Tuning & System"),
+        );
+        for (i, alg) in [
+            SpectrumAlgorithm::Linear,
+            SpectrumAlgorithm::Power,
+            SpectrumAlgorithm::Punch,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x0 = inner_x0 + i as f32 * (col3_w + gap);
+            chips.push(MenuChip {
+                rect: RectF::new(x0, y, x0 + col3_w, y + row_h),
+                label: alg.chip_label(),
+                hit: MenuHit::SpectrumAlgorithm(alg),
+            });
+        }
+        y += row_h + 4.0 * s;
+
+        sensitivity_label_rect = Some(RectF::new(inner_x0, y, bx0 - 6.0 * s, y + compact_h));
+        for (i, (label, hit)) in [
+            ("-", MenuHit::SensitivityDelta(-15)),
+            ("1.0x", MenuHit::SensitivityReset),
+            ("+", MenuHit::SensitivityDelta(15)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x0 = bx0 + i as f32 * (small_btn_w + small_gap);
+            chips.push(MenuChip {
+                rect: RectF::new(x0, y, x0 + small_btn_w, y + compact_h),
                 label,
                 hit,
             });
         }
+        y += compact_h + 4.0 * s;
+
+        min_freq_label_rect = Some(RectF::new(inner_x0, y, bx0 - 6.0 * s, y + compact_h));
+        for (i, (label, hit)) in [
+            ("-10Hz", MenuHit::SpectrumMinFreqDelta(-10)),
+            ("30Hz", MenuHit::SpectrumMinFreqReset),
+            ("+10Hz", MenuHit::SpectrumMinFreqDelta(10)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x0 = bx0 + i as f32 * (small_btn_w + small_gap);
+            chips.push(MenuChip {
+                rect: RectF::new(x0, y, x0 + small_btn_w, y + compact_h),
+                label,
+                hit,
+            });
+        }
+        y += compact_h + 4.0 * s;
+
+        max_freq_label_rect = Some(RectF::new(inner_x0, y, bx0 - 6.0 * s, y + compact_h));
+        for (i, (label, hit)) in [
+            ("-0.5k", MenuHit::SpectrumMaxFreqDelta(-500)),
+            ("16k", MenuHit::SpectrumMaxFreqReset),
+            ("+0.5k", MenuHit::SpectrumMaxFreqDelta(500)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x0 = bx0 + i as f32 * (small_btn_w + small_gap);
+            chips.push(MenuChip {
+                rect: RectF::new(x0, y, x0 + small_btn_w, y + compact_h),
+                label,
+                hit,
+            });
+        }
+        y += compact_h + 4.0 * s;
+
+        offset_label_rect = Some(RectF::new(inner_x0, y, bx0 - 6.0 * s, y + compact_h));
+        for (i, (label, hit)) in [
+            ("-0.5s", MenuHit::LyricOffsetDelta(-500)),
+            ("0.0s", MenuHit::LyricOffsetReset),
+            ("+0.5s", MenuHit::LyricOffsetDelta(500)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x0 = bx0 + i as f32 * (small_btn_w + small_gap);
+            chips.push(MenuChip {
+                rect: RectF::new(x0, y, x0 + small_btn_w, y + compact_h),
+                label,
+                hit,
+            });
+        }
+        y += compact_h + 4.0 * s;
+
+        bg_opacity_label_rect = Some(RectF::new(inner_x0, y, bx0 - 6.0 * s, y + compact_h));
+        for (i, (label, hit)) in [
+            ("-10%", MenuHit::BgOpacityDelta(-10)),
+            (tr(lang, "默认", "Default"), MenuHit::BgOpacityReset),
+            ("+10%", MenuHit::BgOpacityDelta(10)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x0 = bx0 + i as f32 * (small_btn_w + small_gap);
+            chips.push(MenuChip {
+                rect: RectF::new(x0, y, x0 + small_btn_w, y + compact_h),
+                label,
+                hit,
+            });
+        }
+        y += compact_h + 5.0 * s;
+
+        for (i, dock) in [
+            DockAlignment::Auto,
+            DockAlignment::LeftBlank,
+            DockAlignment::RightBlank,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x0 = inner_x0 + i as f32 * (col3_w + gap);
+            chips.push(MenuChip {
+                rect: RectF::new(x0, y, x0 + col3_w, y + row_h),
+                label: dock.label_i18n(lang),
+                hit: MenuHit::Dock(dock),
+            });
+        }
         y += row_h + 4.0 * s;
+
+        for row_items in [
+            [
+                (tr(lang, "屏幕切换", "Display"), MenuHit::CycleMonitor),
+                (tr(lang, "语言切换", "Language"), MenuHit::CycleLanguage),
+            ],
+            [
+                (tr(lang, "复位位置", "Reset Pos"), MenuHit::ResetOffset),
+                (tr(lang, "检查更新", "Updates"), MenuHit::CheckUpdate),
+            ],
+        ] {
+            for (i, (label, hit)) in row_items.into_iter().enumerate() {
+                let x0 = inner_x0 + i as f32 * (col2_w + gap);
+                chips.push(MenuChip {
+                    rect: RectF::new(x0, y, x0 + col2_w, y + row_h),
+                    label,
+                    hit,
+                });
+            }
+            y += row_h + 4.0 * s;
+        }
+        y += 3.0 * s;
     }
 
-    y += 2.0 * s;
+    // Footer divider + Expand/Collapse toggle + Exit
     dividers.push(y);
     y += 6.0 * s;
 
-    // 8. Exit row
+    chips.push(MenuChip {
+        rect: RectF::new(inner_x0, y, inner_x1, y + row_h),
+        label: if expanded {
+            tr(lang, "收起更多设置 ▴", "Less Settings ▴")
+        } else {
+            tr(lang, "更多设置 ▾", "More Settings ▾")
+        },
+        hit: MenuHit::ToggleAdvanced,
+    });
+    y += row_h + 4.0 * s;
+
     let exit_h = 23.0 * s;
     chips.push(MenuChip {
         rect: RectF::new(inner_x0, y, inner_x1, y + exit_h),
@@ -416,6 +475,8 @@ pub fn compute_menu_layout(dpi_scale: f32, lang: ResolvedLang) -> MenuLayout {
         sections,
         chips,
         sensitivity_label_rect,
+        min_freq_label_rect,
+        max_freq_label_rect,
         offset_label_rect,
         bg_opacity_label_rect,
         dividers,
@@ -540,35 +601,46 @@ mod tests {
     #[test]
     fn menu_layout_has_valid_non_overlapping_hitboxes() {
         for lang in [ResolvedLang::Zh, ResolvedLang::En] {
-            let layout = compute_menu_layout(1.0, lang);
-            assert!(layout.width > 280.0 && layout.height < 640.0);
-            assert_eq!(layout.chips.len(), 44);
-
-            for (i, a) in layout.chips.iter().enumerate() {
+            for (expanded, expected_len, max_h) in [(false, 19usize, 340.0f32), (true, 57usize, 720.0f32)] {
+                let layout = compute_menu_layout(1.0, lang, expanded);
                 assert!(
-                    a.rect.left >= layout.panel_rect.left
-                        && a.rect.right <= layout.panel_rect.right
-                        && a.rect.top >= layout.panel_rect.top
-                        && a.rect.bottom <= layout.panel_rect.bottom
+                    layout.width > 280.0 && layout.height < max_h,
+                    "expanded={expanded} height={} expected < {max_h}",
+                    layout.height
                 );
-                let cx = (a.rect.left + a.rect.right) * 0.5;
-                let cy = (a.rect.top + a.rect.bottom) * 0.5;
-                assert_eq!(hit_test_menu(&layout, cx, cy), Some(a.hit));
+                assert_eq!(layout.chips.len(), expected_len);
+                assert_eq!(layout.sensitivity_label_rect.is_some(), expanded);
+                assert_eq!(layout.min_freq_label_rect.is_some(), expanded);
+                assert_eq!(layout.max_freq_label_rect.is_some(), expanded);
+                assert_eq!(layout.offset_label_rect.is_some(), expanded);
+                assert_eq!(layout.bg_opacity_label_rect.is_some(), expanded);
 
-                for (j, b) in layout.chips.iter().enumerate() {
-                    if i == j {
-                        continue;
-                    }
-                    let overlaps_x =
-                        a.rect.left < b.rect.right - 0.5 && b.rect.left < a.rect.right - 0.5;
-                    let overlaps_y =
-                        a.rect.top < b.rect.bottom - 0.5 && b.rect.top < a.rect.bottom - 0.5;
+                for (i, a) in layout.chips.iter().enumerate() {
                     assert!(
-                        !(overlaps_x && overlaps_y),
-                        "Menu chips {} and {} overlap!",
-                        a.label,
-                        b.label
+                        a.rect.left >= layout.panel_rect.left
+                            && a.rect.right <= layout.panel_rect.right
+                            && a.rect.top >= layout.panel_rect.top
+                            && a.rect.bottom <= layout.panel_rect.bottom
                     );
+                    let cx = (a.rect.left + a.rect.right) * 0.5;
+                    let cy = (a.rect.top + a.rect.bottom) * 0.5;
+                    assert_eq!(hit_test_menu(&layout, cx, cy), Some(a.hit));
+
+                    for (j, b) in layout.chips.iter().enumerate() {
+                        if i == j {
+                            continue;
+                        }
+                        let overlaps_x =
+                            a.rect.left < b.rect.right - 0.5 && b.rect.left < a.rect.right - 0.5;
+                        let overlaps_y =
+                            a.rect.top < b.rect.bottom - 0.5 && b.rect.top < a.rect.bottom - 0.5;
+                        assert!(
+                            !(overlaps_x && overlaps_y),
+                            "Menu chips {} and {} overlap (expanded={expanded})!",
+                            a.label,
+                            b.label
+                        );
+                    }
                 }
             }
         }

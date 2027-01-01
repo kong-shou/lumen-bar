@@ -1,5 +1,6 @@
 # Build artifacts
 /target/
+/dist/
 **/*.rs.bk
 *.pdb
 
@@ -12,3 +13,4 @@ desktop.ini
 
 # Logs and local scratch files
 *.log
+/shots/

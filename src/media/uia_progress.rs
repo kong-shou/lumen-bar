@@ -13,12 +13,12 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationRangeValuePattern, TreeScope_Descendants,
-    UIA_ControlTypePropertyId, UIA_ProgressBarControlTypeId, UIA_RangeValuePatternId,
-    UIA_SliderControlTypeId, UIA_TextControlTypeId,
+    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationRangeValuePattern,
+    TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_ProgressBarControlTypeId,
+    UIA_RangeValuePatternId, UIA_SliderControlTypeId, UIA_TextControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible,
 };
 
@@ -80,25 +80,32 @@ impl UiaProgressTracker {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let uia: Option<IUIAutomation> =
                     CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+                let probe_cond: Option<IUIAutomationCondition> =
+                    uia.as_ref().and_then(|auto| build_probe_condition(auto));
+                let mut cached_hwnd: Option<(String, String, HWND)> = None;
 
                 loop {
                     let tgt = target_bg.lock().clone();
                     if !tgt.active || !tgt.needs_uia || tgt.track_key.is_empty() {
                         *reading_bg.lock() = None;
-                        thread::sleep(Duration::from_millis(400));
+                        cached_hwnd = None;
+                        thread::sleep(Duration::from_millis(600));
                         continue;
                     }
 
-                    let Some(ref auto) = uia else {
-                        thread::sleep(Duration::from_millis(800));
+                    let (Some(ref auto), Some(ref cond)) = (&uia, &probe_cond) else {
+                        thread::sleep(Duration::from_millis(1000));
                         continue;
                     };
 
-                    let (hwnd_opt, is_foreground) =
-                        find_player_window(&tgt.source_id, &tgt.source_app);
+                    let (hwnd_opt, is_foreground) = resolve_cached_player_window(
+                        &mut cached_hwnd,
+                        &tgt.source_id,
+                        &tgt.source_app,
+                    );
                     if let Some(hwnd) = hwnd_opt {
                         if let Some((pos_secs, duration_secs, is_exact_float, duration_from_player)) =
-                            probe_window_progress(auto, hwnd, tgt.known_duration_secs)
+                            probe_window_progress(auto, cond, hwnd, tgt.known_duration_secs)
                         {
                             *reading_bg.lock() = Some(UiaProgressReading {
                                 track_key: tgt.track_key.clone(),
@@ -109,10 +116,10 @@ impl UiaProgressTracker {
                                 sampled_at: Instant::now(),
                             });
                         }
-                        let sleep_ms = if is_foreground { 220 } else { 700 };
+                        let sleep_ms = if is_foreground { 450 } else { 1400 };
                         thread::sleep(Duration::from_millis(sleep_ms));
                     } else {
-                        thread::sleep(Duration::from_millis(650));
+                        thread::sleep(Duration::from_millis(1200));
                     }
                 }
             })
@@ -128,6 +135,52 @@ impl UiaProgressTracker {
     pub fn latest(&self) -> Option<UiaProgressReading> {
         self.reading.lock().clone()
     }
+}
+
+unsafe fn resolve_cached_player_window(
+    cache: &mut Option<(String, String, HWND)>,
+    source_id: &str,
+    source_app: &str,
+) -> (Option<HWND>, bool) {
+    if let Some((ref cid, ref capp, hwnd)) = *cache {
+        if cid == source_id
+            && capp == source_app
+            && !hwnd.is_invalid()
+            && IsWindow(hwnd).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+        {
+            let is_fg = GetForegroundWindow() == hwnd;
+            return (Some(hwnd), is_fg);
+        }
+    }
+    let (found, is_fg) = find_player_window(source_id, source_app);
+    *cache = found.map(|h| (source_id.to_string(), source_app.to_string(), h));
+    (found, is_fg)
+}
+
+unsafe fn build_probe_condition(auto: &IUIAutomation) -> Option<IUIAutomationCondition> {
+    let c_text = auto
+        .CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_TextControlTypeId.0),
+        )
+        .ok()?;
+    let c_slider = auto
+        .CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_SliderControlTypeId.0),
+        )
+        .ok()?;
+    let c_prog = auto
+        .CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_ProgressBarControlTypeId.0),
+        )
+        .ok()?;
+
+    let c_12 = auto.CreateOrCondition(&c_text, &c_slider).ok()?;
+    auto.CreateOrCondition(&c_12, &c_prog).ok()
 }
 
 unsafe fn find_player_window(source_id: &str, source_app: &str) -> (Option<HWND>, bool) {
@@ -239,6 +292,7 @@ unsafe fn query_exe_stem(pid: u32) -> Option<String> {
 
 unsafe fn probe_window_progress(
     auto: &IUIAutomation,
+    cond: &IUIAutomationCondition,
     hwnd: HWND,
     known_duration_secs: f64,
 ) -> Option<(f64, Option<f64>, bool, bool)> {
@@ -246,29 +300,7 @@ unsafe fn probe_window_progress(
     GetWindowRect(hwnd, &mut win_rect).ok()?;
     let root = auto.ElementFromHandle(hwnd).ok()?;
 
-    let c_text = auto
-        .CreatePropertyCondition(
-            UIA_ControlTypePropertyId,
-            &VARIANT::from(UIA_TextControlTypeId.0),
-        )
-        .ok()?;
-    let c_slider = auto
-        .CreatePropertyCondition(
-            UIA_ControlTypePropertyId,
-            &VARIANT::from(UIA_SliderControlTypeId.0),
-        )
-        .ok()?;
-    let c_prog = auto
-        .CreatePropertyCondition(
-            UIA_ControlTypePropertyId,
-            &VARIANT::from(UIA_ProgressBarControlTypeId.0),
-        )
-        .ok()?;
-
-    let c_12 = auto.CreateOrCondition(&c_text, &c_slider).ok()?;
-    let cond = auto.CreateOrCondition(&c_12, &c_prog).ok()?;
-
-    let elements = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+    let elements = root.FindAll(TreeScope_Descendants, cond).ok()?;
     let total = elements.Length().unwrap_or(0).min(600);
     let mut nodes = Vec::with_capacity(64);
 

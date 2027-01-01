@@ -4,18 +4,21 @@ pub mod tray;
 
 use crate::audio::AudioSessionInfo;
 use crate::config::{ColorTheme, LayoutMode, LyricsMode};
-use crate::lyrics::format_single_line_lyric;
+use crate::lyrics::format_inline_lyric;
 use crate::media::UnifiedMediaState;
 
 #[derive(Debug, Clone)]
 pub struct LyricRenderFrame {
     pub current_text: String,
     pub current_trans: Option<String>,
+    pub current_phonetic: Option<String>,
+    pub is_instrumental: bool,
     #[allow(dead_code)]
     pub progress: f32,
     pub karaoke_progress: f32,
     pub prev_text: Option<String>,
     pub prev_trans: Option<String>,
+    pub prev_phonetic: Option<String>,
     pub anim_t: f32,
 }
 
@@ -88,6 +91,10 @@ pub struct ComputedLayout {
     pub mode_btn_rect: Option<RectF>,
     pub drawer_btn_rect: Option<RectF>,
     pub drawer_rect: Option<RectF>,
+    pub sources_area_rect: Option<RectF>,
+    pub drawer_page_size: usize,
+    pub drawer_page_count: usize,
+    pub drawer_page_index: usize,
     pub source_pills: Vec<SourcePillHitbox>,
     pub theme_dots: Vec<ThemeDotHitbox>,
     pub reveal_capsule_rect: Option<RectF>,
@@ -97,8 +104,9 @@ pub struct ComputedLayout {
     pub morph_progress: Option<f32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HitTarget {
+    #[default]
     None,
     Art,
     Text,
@@ -111,6 +119,33 @@ pub enum HitTarget {
     DrawerBtn,
     SourcePill(u32),
     ThemeDot(ColorTheme),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TransportAnimSnapshot {
+    /// 0.0 = Play triangle, 1.0 = Pause twin bars.
+    pub play_morph: f32,
+    /// Click pulse progress in (0.0..1.0), 0.0 when idle.
+    pub play_pulse: f32,
+    pub prev_pulse: f32,
+    pub next_pulse: f32,
+    /// Smooth hover intensities in [0.0, 1.0].
+    pub prev_hover: f32,
+    pub play_hover: f32,
+    pub next_hover: f32,
+    pub pressed: HitTarget,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SkipClickKinematics {
+    pub tri_dx: f32,
+    pub tri_scale_x: f32,
+    pub tri_scale_y: f32,
+    pub bar_dx: f32,
+    pub bar_scale_y: f32,
+    pub ghost_dx: f32,
+    pub ghost_alpha: f32,
+    pub highlight_mix: f32,
 }
 
 pub fn hit_test(layout: &ComputedLayout, x: f32, y: f32) -> HitTarget {
@@ -170,10 +205,58 @@ pub fn hit_test(layout: &ComputedLayout, x: f32, y: f32) -> HitTarget {
     HitTarget::None
 }
 
+/// Computes `(clamped_page, page_count, start_idx, end_idx)` for fixed-size source pages.
+pub fn paginate_source_indices(
+    total: usize,
+    page_size: usize,
+    requested_page: usize,
+) -> (usize, usize, usize, usize) {
+    if total == 0 || page_size == 0 {
+        return (0, 0, 0, 0);
+    }
+    let page_count = total.div_ceil(page_size);
+    let clamped_page = requested_page.min(page_count - 1);
+    let start = clamped_page * page_size;
+    let end = (start + page_size).min(total);
+    (clamped_page, page_count, start, end)
+}
+
+/// Steps drawer page index forward or backward with clean wrap-around modulo `page_count`.
+pub fn step_drawer_page(current_page: usize, page_count: usize, delta_steps: i32) -> usize {
+    if page_count <= 1 {
+        return 0;
+    }
+    let cur = (current_page % page_count) as i32;
+    (cur + delta_steps).rem_euclid(page_count as i32) as usize
+}
+
+/// Computes `(outgoing(dy, scale_y, alpha), incoming(dy, scale_y, alpha))` for flip-clock / slot-machine group paging.
+pub fn compute_flip_clock_group_motion(
+    raw_t: f32,
+    direction: f32,
+    travel_h: f32,
+) -> ((f32, f32, f32), (f32, f32, f32)) {
+    let t = raw_t.clamp(0.0, 1.0);
+    let dir = if direction >= 0.0 { 1.0 } else { -1.0 };
+
+    let e_out = ease_out_cubic(t);
+    let out_dy = -dir * travel_h * e_out;
+    let out_scale_y = (1.0 - 0.38 * e_out).clamp(0.4, 1.0);
+    let out_alpha = (1.0 - t * 1.15).clamp(0.0, 1.0);
+
+    let e_in = ease_out_back(t);
+    let in_dy = dir * travel_h * (1.0 - e_in);
+    let in_scale_y = (0.62 + 0.38 * ease_out_cubic(t)).min(1.0);
+    let in_alpha = (t * 1.35).clamp(0.0, 1.0);
+
+    ((out_dy, out_scale_y, out_alpha), (in_dy, in_scale_y, in_alpha))
+}
+
 /// Computes an all-in-taskbar horizontal layout strictly clamped inside `available_width x taskbar_height`.
 pub fn compute_layout(
     mode: LayoutMode,
     inline_drawer_open: bool,
+    drawer_page: usize,
     spectrum_enabled: bool,
     available_width_px: i32,
     taskbar_height_px: i32,
@@ -472,6 +555,10 @@ pub fn compute_layout(
     // Build inline horizontal drawer inside the taskbar if open
     let mut source_pills = Vec::new();
     let mut theme_dots = Vec::new();
+    let mut sources_area_rect = None;
+    let mut drawer_page_size = 0usize;
+    let mut drawer_page_count = 0usize;
+    let mut drawer_page_index = 0usize;
     let drawer_rect = if drawer_w >= 72.0 * s {
         let dr = RectF::new(main_w + 2.0 * s, pill_top + 2.0 * s, (pill_rect.right - 4.0 * s).max(main_w + 48.0 * s), pill_bottom - 2.0 * s);
         let mut dx = dr.left + 6.0 * s;
@@ -493,15 +580,42 @@ pub fn compute_layout(
             }
         }
 
-        // Fill remaining space on the left of the drawer with active audio source pills
+        // Fill remaining space on the left of the drawer with paginated active audio source pills
+        let sources_left = dx;
         let sources_right = dots_left - 8.0 * s;
-        let avail_sources_w = (sources_right - dx).max(0.0);
-        let max_pills = ((avail_sources_w / (68.0 * s)).floor() as usize).clamp(0, 3);
-        let count = sessions.len().min(max_pills);
-        if count > 0 {
+        let avail_sources_w = (sources_right - sources_left).max(0.0);
+        if avail_sources_w >= 24.0 * s {
+            sources_area_rect = Some(RectF::new(sources_left, dr.top, sources_right, dr.bottom));
+        }
+
+        let prelim_max = ((avail_sources_w / (68.0 * s)).floor() as usize).clamp(0, 3);
+        let has_multi_pages = prelim_max > 0 && sessions.len() > prelim_max;
+        let pills_avail_w = if has_multi_pages {
+            (avail_sources_w - 6.0 * s).max(0.0)
+        } else {
+            avail_sources_w
+        };
+        let page_size = if prelim_max == 0 {
+            0
+        } else if has_multi_pages {
+            ((pills_avail_w / (68.0 * s)).floor() as usize).clamp(1, 3)
+        } else {
+            prelim_max
+        };
+
+        let (clamped_page, page_count, start, end) =
+            paginate_source_indices(sessions.len(), page_size, drawer_page);
+        drawer_page_size = page_size;
+        drawer_page_count = page_count;
+        drawer_page_index = clamped_page;
+
+        if end > start {
+            let slot_count = sessions.len().min(page_size).max(end - start);
             let pill_gap = 4.0 * s;
-            let each_w = ((avail_sources_w - pill_gap * (count as f32 - 1.0)) / count as f32).min(118.0 * s);
-            for sess in sessions.iter().take(count) {
+            let each_w =
+                ((pills_avail_w - pill_gap * (slot_count as f32 - 1.0)) / slot_count as f32)
+                    .min(118.0 * s);
+            for sess in &sessions[start..end] {
                 let pr = RectF::new(dx, dr.top + 3.0 * s, dx + each_w, dr.bottom - 3.0 * s);
                 source_pills.push(SourcePillHitbox {
                     rect: pr,
@@ -535,6 +649,10 @@ pub fn compute_layout(
         mode_btn_rect,
         drawer_btn_rect,
         drawer_rect,
+        sources_area_rect,
+        drawer_page_size,
+        drawer_page_count,
+        drawer_page_index,
         source_pills,
         theme_dots,
         reveal_capsule_rect,
@@ -548,6 +666,105 @@ pub fn compute_layout(
 pub fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
+}
+
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
+    }
+}
+
+/// Computes the two clockwise morphing quads `[half_0, half_1]` smoothly transforming Play (0.0) <-> Pause (1.0).
+pub fn compute_play_pause_morph_polys(
+    cx: f32,
+    cy: f32,
+    r: f32,
+    bw: f32,
+    gap: f32,
+    s: f32,
+    raw_t: f32,
+) -> ([(f32, f32); 4], [(f32, f32); 4]) {
+    let t = raw_t.clamp(0.0, 1.0);
+    let m = ease_in_out_cubic(t);
+    let angle = m * std::f32::consts::FRAC_PI_2;
+    let (sin_a, cos_a) = angle.sin_cos();
+    let spin_scale = 1.0 - 0.11 * (std::f32::consts::PI * t).sin().max(0.0);
+    let overlap = (1.0 - (t / 0.12).clamp(0.0, 1.0)) * 0.35 * s;
+
+    let play_0 = [
+        (-0.65 * r, -r),
+        (0.95 * r, 0.0),
+        (0.95 * r, overlap),
+        (-0.65 * r, overlap),
+    ];
+    let pause_0 = [
+        (-r, -gap - bw),
+        (r, -gap - bw),
+        (r, -gap),
+        (-r, -gap),
+    ];
+
+    let play_1 = [
+        (-0.65 * r, -overlap),
+        (0.95 * r, -overlap),
+        (0.95 * r, 0.0),
+        (-0.65 * r, r),
+    ];
+    let pause_1 = [
+        (-r, gap),
+        (r, gap),
+        (r, gap + bw),
+        (-r, gap + bw),
+    ];
+
+    let transform_quad = |a: [(f32, f32); 4], b: [(f32, f32); 4]| -> [(f32, f32); 4] {
+        let mut out = [(0.0f32, 0.0f32); 4];
+        for i in 0..4 {
+            let lx = (a[i].0 + (b[i].0 - a[i].0) * m) * spin_scale;
+            let ly = (a[i].1 + (b[i].1 - a[i].1) * m) * spin_scale;
+            out[i] = (cx + lx * cos_a - ly * sin_a, cy + lx * sin_a + ly * cos_a);
+        }
+        out
+    };
+
+    (transform_quad(play_0, pause_0), transform_quad(play_1, pause_1))
+}
+
+/// Computes silky spring-kick kinematics for Previous (`dir = -1.0`) and Next (`dir = +1.0`) track clicks.
+pub fn compute_skip_click_kinematics(raw_t: f32, dir: f32, s: f32) -> SkipClickKinematics {
+    if raw_t <= 0.0 || raw_t >= 1.0 {
+        return SkipClickKinematics {
+            tri_dx: 0.0,
+            tri_scale_x: 1.0,
+            tri_scale_y: 1.0,
+            bar_dx: 0.0,
+            bar_scale_y: 1.0,
+            ghost_dx: 0.0,
+            ghost_alpha: 0.0,
+            highlight_mix: 0.0,
+        };
+    }
+    let t = raw_t.clamp(0.0, 1.0);
+    let e = ease_out_cubic(t);
+    let impulse = (std::f32::consts::PI * e).sin().max(0.0);
+    let bar_impulse = (std::f32::consts::PI * ease_out_cubic((t * 1.18).min(1.0)))
+        .sin()
+        .max(0.0);
+    let d = if dir >= 0.0 { 1.0 } else { -1.0 };
+
+    SkipClickKinematics {
+        tri_dx: d * 3.1 * s * impulse,
+        tri_scale_x: 1.0 + 0.14 * impulse,
+        tri_scale_y: 1.0 - 0.09 * impulse,
+        bar_dx: d * 1.15 * s * bar_impulse,
+        bar_scale_y: 1.0 + 0.18 * bar_impulse,
+        ghost_dx: d * 5.2 * s * e,
+        ghost_alpha: (1.0 - e) * 0.58,
+        highlight_mix: impulse,
+    }
 }
 
 /// Mild spring pop-in easing with subtle 3% overshoot for incoming lyric lines.
@@ -586,6 +803,16 @@ fn lerp_opt(from: Option<RectF>, to: Option<RectF>, t: f32, slide_dx: f32) -> Op
 
 /// Smoothly morphs between `from` and `to` layouts without resizing the underlying swap-chain mid-flight.
 pub fn interpolate_layout(from: &ComputedLayout, to: &ComputedLayout, raw_t: f32) -> ComputedLayout {
+    interpolate_layout_with_fade(from, to, raw_t, true)
+}
+
+/// Morphs between `from` and `to` layouts while optionally keeping content alpha opaque (e.g. taskbar resize).
+pub fn interpolate_layout_with_fade(
+    from: &ComputedLayout,
+    to: &ComputedLayout,
+    raw_t: f32,
+    fade_content: bool,
+) -> ComputedLayout {
     let t = raw_t.clamp(0.0, 1.0);
     let e = ease_out_cubic(t);
 
@@ -601,6 +828,7 @@ pub fn interpolate_layout(from: &ComputedLayout, to: &ComputedLayout, raw_t: f32
     let mode_btn_rect = lerp_opt(from.mode_btn_rect, to.mode_btn_rect, e, 8.0);
     let drawer_btn_rect = lerp_opt(from.drawer_btn_rect, to.drawer_btn_rect, e, 8.0);
     let drawer_rect = lerp_opt(from.drawer_rect, to.drawer_rect, e, 18.0);
+    let sources_area_rect = lerp_opt(from.sources_area_rect, to.sources_area_rect, e, 18.0);
 
     let source_pills = to
         .source_pills
@@ -658,12 +886,20 @@ pub fn interpolate_layout(from: &ComputedLayout, to: &ComputedLayout, raw_t: f32
         mode_btn_rect,
         drawer_btn_rect,
         drawer_rect,
+        sources_area_rect,
+        drawer_page_size: to.drawer_page_size,
+        drawer_page_count: to.drawer_page_count,
+        drawer_page_index: to.drawer_page_index,
         source_pills,
         theme_dots,
         reveal_capsule_rect,
         reveal_alpha: lerp_f32(from.reveal_alpha, to.reveal_alpha, e),
         single_line_text: to.single_line_text,
-        content_alpha: (t * 1.45).clamp(0.0, 1.0),
+        content_alpha: if fade_content {
+            (t * 1.45).clamp(0.0, 1.0)
+        } else {
+            1.0
+        },
         morph_progress: Some(e),
     }
 }
@@ -681,16 +917,30 @@ pub fn resolve_inline_display(
 ) -> (String, String, Option<String>, bool) {
     if lyrics_mode == LyricsMode::InlineSubtitle && track_elapsed_secs >= 4.0 && !hovering_text {
         if let Some(lyr) = lyric_frame {
-            let combined = format_single_line_lyric(
-                &lyr.current_text,
-                lyr.current_trans.as_deref(),
-                show_translation,
-            );
+            let combined = if lyr.is_instrumental {
+                lyr.current_text.trim().to_string()
+            } else {
+                format_inline_lyric(
+                    &lyr.current_text,
+                    lyr.current_phonetic.as_deref(),
+                    lyr.current_trans.as_deref(),
+                    show_translation,
+                )
+            };
             let lyric_str = format!("♪ {combined}");
-            let prev_str = lyr.prev_text.as_deref().map(|pt| {
-                let pc = format_single_line_lyric(pt, lyr.prev_trans.as_deref(), show_translation);
-                format!("♪ {pc}")
-            });
+            let prev_str = if lyr.is_instrumental {
+                None
+            } else {
+                lyr.prev_text.as_deref().map(|pt| {
+                    let pc = format_inline_lyric(
+                        pt,
+                        lyr.prev_phonetic.as_deref(),
+                        lyr.prev_trans.as_deref(),
+                        show_translation,
+                    );
+                    format!("♪ {pc}")
+                })
+            };
             if mode == LayoutMode::Compact {
                 return (lyric_str, media.subtitle.clone(), prev_str, true);
             }
@@ -737,6 +987,8 @@ mod tests {
             extra_sources_count: 1,
             track_revision: 1,
             has_audio: true,
+            has_smtc_live_lyrics: false,
+            smtc_live_lyric: None,
         };
         let sessions = vec![
             AudioSessionInfo {
@@ -770,6 +1022,7 @@ mod tests {
                 let layout = compute_layout(
                     mode,
                     drawer,
+                    0,
                     true,
                     avail_w,
                     tb_h,
@@ -834,10 +1087,12 @@ mod tests {
             extra_sources_count: 0,
             track_revision: 1,
             has_audio: true,
+            has_smtc_live_lyrics: false,
+            smtc_live_lyric: None,
         };
-        let std_l = compute_layout(LayoutMode::Standard, false, true, 640, 48, 1.0, &media, &[], 0.0);
-        let opt_l = compute_layout(LayoutMode::OpticalFocus, false, true, 640, 48, 1.0, &media, &[], 0.0);
-        let cmp_l = compute_layout(LayoutMode::Compact, false, true, 640, 48, 1.0, &media, &[], 0.0);
+        let std_l = compute_layout(LayoutMode::Standard, false, 0, true, 640, 48, 1.0, &media, &[], 0.0);
+        let opt_l = compute_layout(LayoutMode::OpticalFocus, false, 0, true, 640, 48, 1.0, &media, &[], 0.0);
+        let cmp_l = compute_layout(LayoutMode::Compact, false, 0, true, 640, 48, 1.0, &media, &[], 0.0);
 
         for (from, to) in [(&std_l, &opt_l), (&opt_l, &cmp_l), (&cmp_l, &std_l)] {
             let mut prev_w = from.pill_rect.width();
@@ -877,14 +1132,19 @@ mod tests {
             extra_sources_count: 0,
             track_revision: 2,
             has_audio: true,
+            has_smtc_live_lyrics: false,
+            smtc_live_lyric: None,
         };
         let lyr = LyricRenderFrame {
             current_text: "Chasing the neon light".to_string(),
             current_trans: Some("追逐霓虹微光".to_string()),
+            current_phonetic: None,
+            is_instrumental: false,
             progress: 0.4,
             karaoke_progress: 0.45,
             prev_text: Some("Old line".to_string()),
             prev_trans: None,
+            prev_phonetic: None,
             anim_t: 0.5,
         };
 
@@ -942,6 +1202,56 @@ mod tests {
         );
         assert!(!act_flt);
         assert_eq!(l1_flt, "Collateral");
+
+        // Phonetic annotation formats cleanly inline
+        let lyr_jp = LyricRenderFrame {
+            current_text: "桜の匂い".to_string(),
+            current_trans: Some("樱花的香气".to_string()),
+            current_phonetic: Some("さくらのにおい".to_string()),
+            is_instrumental: false,
+            progress: 0.5,
+            karaoke_progress: 0.5,
+            prev_text: None,
+            prev_trans: None,
+            prev_phonetic: None,
+            anim_t: 1.0,
+        };
+        let (_, l2_jp, _, act_jp) = resolve_inline_display(
+            LayoutMode::Standard,
+            LyricsMode::InlineSubtitle,
+            true,
+            &media,
+            Some(&lyr_jp),
+            5.0,
+            false,
+        );
+        assert!(act_jp);
+        assert_eq!(l2_jp, "♪ 桜の匂い (さくらのにおい)  ·  樱花的香气");
+
+        // Instrumental frame displays clean instrumental marker
+        let lyr_inst = LyricRenderFrame {
+            current_text: "纯音乐 · 器乐欣赏".to_string(),
+            current_trans: None,
+            current_phonetic: None,
+            is_instrumental: true,
+            progress: 0.2,
+            karaoke_progress: 0.0,
+            prev_text: None,
+            prev_trans: None,
+            prev_phonetic: None,
+            anim_t: 1.0,
+        };
+        let (_, l2_inst, _, act_inst) = resolve_inline_display(
+            LayoutMode::Standard,
+            LyricsMode::InlineSubtitle,
+            true,
+            &media,
+            Some(&lyr_inst),
+            5.0,
+            false,
+        );
+        assert!(act_inst);
+        assert_eq!(l2_inst, "♪ 纯音乐 · 器乐欣赏");
     }
 
     #[test]
@@ -964,26 +1274,189 @@ mod tests {
             extra_sources_count: 0,
             track_revision: 1,
             has_audio: true,
+            has_smtc_live_lyrics: false,
+            smtc_live_lyric: None,
         };
-        let std_on = compute_layout(LayoutMode::Standard, false, true, 640, 48, 1.0, &media, &[], 0.0);
-        let std_off = compute_layout(LayoutMode::Standard, false, false, 640, 48, 1.0, &media, &[], 0.0);
+        let std_on = compute_layout(LayoutMode::Standard, false, 0, true, 640, 48, 1.0, &media, &[], 0.0);
+        let std_off = compute_layout(LayoutMode::Standard, false, 0, false, 640, 48, 1.0, &media, &[], 0.0);
         let btn_on = std_on.style_btn_rect.expect("standard style btn on");
         let btn_off = std_off.style_btn_rect.expect("standard style btn off");
         assert_eq!(btn_on.left, btn_off.left);
         assert_eq!(btn_on.right, btn_off.right);
         assert_eq!(std_on.pill_rect.width(), std_off.pill_rect.width());
 
-        let opt_on = compute_layout(LayoutMode::OpticalFocus, false, true, 640, 48, 1.0, &media, &[], 0.0);
+        let opt_on = compute_layout(LayoutMode::OpticalFocus, false, 0, true, 640, 48, 1.0, &media, &[], 0.0);
         let opt_btn = opt_on.style_btn_rect.expect("optical focus exposes spectrum toggle");
         assert!(opt_btn.left >= opt_on.spectrum_rect.right);
 
-        let cmp_on = compute_layout(LayoutMode::Compact, false, true, 640, 48, 1.0, &media, &[], 0.0);
-        let cmp_off = compute_layout(LayoutMode::Compact, false, false, 640, 48, 1.0, &media, &[], 0.0);
+        let cmp_on = compute_layout(LayoutMode::Compact, false, 0, true, 640, 48, 1.0, &media, &[], 0.0);
+        let cmp_off = compute_layout(LayoutMode::Compact, false, 0, false, 640, 48, 1.0, &media, &[], 0.0);
         assert!(cmp_on.spectrum_rect.width() > 0.0);
         assert_eq!(cmp_off.spectrum_rect.width(), 0.0);
         assert!(
             cmp_off.text_rect.unwrap().width() > cmp_on.text_rect.unwrap().width(),
             "compact mode should reclaim spectrum width for text when spectrum is off"
         );
+    }
+
+    #[test]
+    fn interpolate_layout_with_fade_preserves_content_alpha_for_resize_morph() {
+        let media = UnifiedMediaState {
+            title: "Test".to_string(),
+            artist: "Artist".to_string(),
+            subtitle: "Artist".to_string(),
+            source_id: String::new(),
+            source_label: "Spotify".to_string(),
+            is_playing: true,
+            playback_rate: 1.0,
+            has_smtc_timeline: true,
+            can_control: true,
+            progress: Some(0.5),
+            position_secs: 30.0,
+            duration_secs: 60.0,
+            icon_or_art: None,
+            album_palette: None,
+            extra_sources_count: 0,
+            track_revision: 1,
+            has_audio: true,
+            has_smtc_live_lyrics: false,
+            smtc_live_lyric: None,
+        };
+        let wide = compute_layout(LayoutMode::Standard, false, 0, true, 640, 48, 1.0, &media, &[], 0.0);
+        let narrow = compute_layout(LayoutMode::Standard, false, 0, true, 380, 48, 1.0, &media, &[], 0.0);
+
+        let shrink_start = interpolate_layout_with_fade(&wide, &narrow, 0.0, false);
+        assert_eq!(shrink_start.content_alpha, 1.0);
+        assert_eq!(shrink_start.morph_progress, Some(0.0));
+        assert_eq!(shrink_start.total_width, wide.total_width.max(narrow.total_width));
+        assert!((shrink_start.pill_rect.width() - wide.pill_rect.width()).abs() < 1e-4);
+
+        let shrink_mid = interpolate_layout_with_fade(&wide, &narrow, 0.25, false);
+        assert_eq!(shrink_mid.content_alpha, 1.0);
+        assert_eq!(shrink_mid.morph_progress, Some(ease_out_cubic(0.25)));
+        assert!(shrink_mid.pill_rect.width() < wide.pill_rect.width());
+        assert!(shrink_mid.pill_rect.width() > narrow.pill_rect.width());
+
+        let expand_mid = interpolate_layout_with_fade(&narrow, &wide, 0.25, false);
+        assert_eq!(expand_mid.content_alpha, 1.0);
+        assert_eq!(expand_mid.total_width, wide.total_width.max(narrow.total_width));
+        assert!(expand_mid.pill_rect.width() > narrow.pill_rect.width());
+        assert!(expand_mid.pill_rect.width() < wide.pill_rect.width());
+
+        let fading_mid = interpolate_layout_with_fade(&wide, &narrow, 0.25, true);
+        assert!(fading_mid.content_alpha < 1.0);
+    }
+
+    #[test]
+    fn drawer_pagination_slices_clamps_and_wraps_pages() {
+        assert_eq!(paginate_source_indices(0, 3, 2), (0, 0, 0, 0));
+        assert_eq!(paginate_source_indices(5, 3, 0), (0, 2, 0, 3));
+        assert_eq!(paginate_source_indices(5, 3, 1), (1, 2, 3, 5));
+        assert_eq!(paginate_source_indices(5, 3, 9), (1, 2, 3, 5));
+
+        assert_eq!(step_drawer_page(0, 3, 1), 1);
+        assert_eq!(step_drawer_page(2, 3, 1), 0);
+        assert_eq!(step_drawer_page(0, 3, -1), 2);
+        assert_eq!(step_drawer_page(0, 1, -1), 0);
+
+        let media = UnifiedMediaState {
+            title: "Test".to_string(),
+            artist: "Artist".to_string(),
+            subtitle: "Artist".to_string(),
+            source_id: String::new(),
+            source_label: "Spotify".to_string(),
+            is_playing: true,
+            playback_rate: 1.0,
+            has_smtc_timeline: true,
+            can_control: true,
+            progress: Some(0.5),
+            position_secs: 30.0,
+            duration_secs: 60.0,
+            icon_or_art: None,
+            album_palette: None,
+            extra_sources_count: 2,
+            track_revision: 1,
+            has_audio: true,
+            has_smtc_live_lyrics: false,
+            smtc_live_lyric: None,
+        };
+        let sessions: Vec<AudioSessionInfo> = (1..=5)
+            .map(|pid| AudioSessionInfo {
+                pid,
+                app_name: format!("App{pid}"),
+                window_title: String::new(),
+                peak: 0.2,
+                volume: 0.5,
+                muted: false,
+                first_seen_seq: pid as u64,
+                recently_active: true,
+                icon_bgra: None,
+            })
+            .collect();
+
+        let p0 = compute_layout(LayoutMode::Standard, true, 0, true, 900, 48, 1.0, &media, &sessions, 0.0);
+        let p1 = compute_layout(LayoutMode::Standard, true, 1, true, 900, 48, 1.0, &media, &sessions, 0.0);
+        assert_eq!(p0.drawer_page_size, 3);
+        assert_eq!(p0.drawer_page_count, 2);
+        assert_eq!(p0.drawer_page_index, 0);
+        assert_eq!(p0.source_pills.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(p1.drawer_page_index, 1);
+        assert_eq!(p1.source_pills.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![4, 5]);
+        assert!(p0.sources_area_rect.is_some());
+        // Last page aligns column width to full page width
+        assert!((p0.source_pills[0].rect.width() - p1.source_pills[0].rect.width()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn flip_clock_group_motion_starts_at_rest_and_settles_cleanly() {
+        let ((o_dy0, o_sy0, o_a0), (i_dy0, i_sy0, i_a0)) =
+            compute_flip_clock_group_motion(0.0, 1.0, 36.0);
+        assert_eq!(o_dy0, 0.0);
+        assert!((o_sy0 - 1.0).abs() < 1e-6);
+        assert!((o_a0 - 1.0).abs() < 1e-6);
+        assert!((i_dy0 - 36.0).abs() < 1e-4);
+        assert!((i_sy0 - 0.62).abs() < 1e-6);
+        assert_eq!(i_a0, 0.0);
+
+        let ((o_dy1, _, o_a1), (i_dy1, i_sy1, i_a1)) =
+            compute_flip_clock_group_motion(1.0, 1.0, 36.0);
+        assert!((o_dy1 + 36.0).abs() < 1e-4);
+        assert_eq!(o_a1, 0.0);
+        assert!(i_dy1.abs() < 1e-4);
+        assert!((i_sy1 - 1.0).abs() < 1e-6);
+        assert!((i_a1 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn play_pause_morph_matches_play_and_pause_endpoints() {
+        let (q0_play, q1_play) = compute_play_pause_morph_polys(100.0, 50.0, 10.0, 2.0, 2.0, 1.0, 0.0);
+        assert!((q0_play[0].0 - 93.5).abs() < 1e-3 && (q0_play[0].1 - 40.0).abs() < 1e-3);
+        assert!((q0_play[1].0 - 109.5).abs() < 1e-3 && (q0_play[1].1 - 50.0).abs() < 1e-3);
+        assert!((q1_play[3].0 - 93.5).abs() < 1e-3 && (q1_play[3].1 - 60.0).abs() < 1e-3);
+
+        let (q0_pause, q1_pause) = compute_play_pause_morph_polys(100.0, 50.0, 10.0, 2.0, 2.0, 1.0, 1.0);
+        let right_min_x = q0_pause.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+        let right_max_x = q0_pause.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+        let left_min_x = q1_pause.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+        let left_max_x = q1_pause.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+        assert!((left_min_x - 96.0).abs() < 1e-3 && (left_max_x - 98.0).abs() < 1e-3);
+        assert!((right_min_x - 102.0).abs() < 1e-3 && (right_max_x - 104.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn skip_click_kinematics_kicks_directionally_and_settles_to_rest() {
+        let rest0 = compute_skip_click_kinematics(0.0, 1.0, 1.5);
+        assert_eq!(rest0.tri_dx, 0.0);
+        assert_eq!(rest0.ghost_alpha, 0.0);
+
+        let peak_next = compute_skip_click_kinematics(0.22, 1.0, 1.0);
+        let peak_prev = compute_skip_click_kinematics(0.22, -1.0, 1.0);
+        assert!(peak_next.tri_dx > 2.0 && peak_next.ghost_dx > 0.0);
+        assert!((peak_prev.tri_dx + peak_next.tri_dx).abs() < 1e-4);
+        assert!(peak_next.highlight_mix > 0.5);
+
+        let end = compute_skip_click_kinematics(1.0, 1.0, 1.5);
+        assert_eq!(end.tri_dx, 0.0);
+        assert_eq!(end.bar_scale_y, 1.0);
     }
 }

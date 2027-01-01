@@ -29,9 +29,10 @@ LumenBar is a native Windows desktop tool built purely in **Rust** with **Win32,
   - **Standard**: Full strip with album art, track info, spectrum stage, transport controls, and audio source drawer trigger.
   - **OpticalFocus**: Showcases artwork and the spectrum stage at rest, smoothly revealing controls on hover or track changes.
   - **Compact**: Minimal footprint that reuses the title slot when inline lyrics are enabled.
-- **6 Optical Spectrum Styles, Detail Controls & Border Progress**
-  - Styles: **PrismBars**, **AuroraWave**, **OpticalFilaments**, **StardustMatrix**, **LiquidGlassWave**, and **PulseLine**.
+- **9 Optical Spectrum Styles, Detail Controls & Border Progress**
+  - Styles: **PrismBars**, **AuroraWave**, **OpticalFilaments**, **StardustMatrix**, **LiquidGlassWave**, **PulseLine**, **Silk Ribbons**, **Stardust Stream**, and **Resonance Core**, all smoothly feathered along both horizontal edges.
   - Includes **Gain/Sensitivity (`0.50x ~ 1.80x`)**, toggleable **Glass Reflection** and **Border Pulse** (beat-reactive window/halo/art pulsing), standby breathing shimmer, and an optical **border progress beam** tracing clockwise along the rounded strip perimeter.
+  - **v3 Lone Peak Mountain Range DSP (Linear / Power / Punch)**: switch live from **Linear** (fixed default EQ linear mountains), **Power** (default: shared song P90 reference + Floor/Gamma lone-peak expansion) and **Punch** (Power plus fast/slow envelope transient layer) in the context menu's Tuning & System section. A single shared P90 reference, +7 dB low shelf and 0.86→0.92 soft shoulder keep weak bands grounded while real peaks stand alone without pinning dense masters.
 - **Custom Background Layer**
   - Includes a built-in adapted panoramic wallpaper (`assets/default-bg.jpg`), or lets you disable it or choose any local PNG/JPG/BMP/WebP image with adjustable opacity (`20% ~ 95%`).
 - **Seamless Audio Hot-Swap & Per-App Source Drawer**
@@ -47,11 +48,12 @@ LumenBar is a native Windows desktop tool built purely in **Rust** with **Win32,
 
 ## Quick Start
 
-### Option 1: Download Prebuilt Binary
+### Option 1: Download Prebuilt Release (Recommended)
 
-1. Download `lumen-bar-windows-x64.zip` from [Releases](https://github.com/kong-shou/lumen-bar/releases).
-2. Extract anywhere and run `lumen-bar.exe`.
-3. Right-click the strip or system tray icon to open the opaque Direct2D control panel.
+1. Go to [Releases](https://github.com/kong-shou/lumen-bar/releases):
+   - **Windows Installer (Recommended)**: Download and run `LumenBar-Setup-*-x64.exe`. Installs per-user by default with no UAC prompt, preserves `%APPDATA%\LumenBar` settings & lyrics cache intact, and seamlessly migrates existing portable configs and `HKCU\Run` autostart entries.
+   - **Portable Archive**: Download `lumen-bar-windows-x64.zip`, extract anywhere, and run `lumen-bar.exe`.
+2. Right-click the strip or system tray icon to open the opaque Direct2D control panel.
 
 ### Option 2: Build from Source
 
@@ -67,6 +69,9 @@ cd lumen-bar
 cargo test --locked
 cargo build --release --locked
 .\target\release\lumen-bar.exe --smoke-test
+
+# Build Windows installer (requires Inno Setup 6; outputs to dist/)
+.\scripts\build-installer.ps1
 ```
 
 ---
@@ -77,11 +82,11 @@ cargo build --release --locked
 | --- | --- | --- |
 | Album Art / Mode Button | Left Click | Cycle layout mode (`Standard` → `Optical` → `Compact`) |
 | Spectrum Toggle Button (3-bar icon) | Left Click | Show / hide optical spectrum visuals (slashed icon when off) |
-| Spectrum Canvas | Left Click / Scroll | Cycle 6 optical spectrum styles (when spectrum is enabled) |
+| Spectrum Canvas | Left Click / Scroll | Cycle 9 optical spectrum styles (when spectrum is enabled) |
 | Media Buttons | Left Click | Previous / Play-Pause / Next via SMTC |
 | Playback Info (Art / Track / Controls) | Mouse Wheel | Switch active SMTC media app (e.g., NetEase / Kugou / Chrome) |
 | Drawer Button / Tray Icon | Left Click | Toggle inline audio source drawer |
-| Audio Source Pill | Left Click / Drag / Scroll | Toggle mute / Slide volume directly / Fine adjust (`±5%`) |
+| Audio Source Pill | Left Click / Drag / Scroll / `Ctrl` + Scroll | Toggle mute / Slide volume directly / Fine adjust (`±5%`) / Hold `Ctrl` + Scroll to flip pages |
 | Theme Dot | Left Click | Select color theme |
 | Strip / Tray Icon | Right Click | Toggle opaque optical control menu |
 | Strip Body | `Alt` + Left Drag | Fine-tune horizontal offset in the taskbar blank space |
